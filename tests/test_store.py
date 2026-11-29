@@ -6,8 +6,10 @@ import sqlite3
 import tempfile
 from threading import Barrier
 import unittest
+from unittest.mock import patch
 
 from datatrail.errors import Conflict, InvalidInput, NotFound
+from datatrail.ingest import parse_csv
 from datatrail.store import Store
 
 
@@ -40,6 +42,53 @@ class StoreTests(unittest.TestCase):
         retry = self.store.import_csv("suppliers", "id", b"id,name\nA,Ada\n", "renamed.csv")
         self.assertEqual(retry, {**first, "replayed": True})
         self.assertEqual(len(self.store.imports("suppliers")), 1)
+
+    def test_exact_retry_skips_parsing_when_the_saved_rules_are_repeated_or_omitted(self):
+        content = b"id,name,qty\nA,Ada,3\n"
+        first = self.store.import_csv("suppliers", "id", content, "feed.csv", ["qty:integer", "name:integer"],
+                                      None, ["name:Ada", "name:Bea"], ["qty:[0-9]+"])
+        with patch("datatrail.store.parse_csv", side_effect=AssertionError("parsed")):
+            omitted = self.store.import_csv("suppliers", "id", content, "renamed.csv")
+            repeated = self.store.import_csv("suppliers", "id", content, "again.csv",
+                                             ["name:integer", "qty:integer"], None,
+                                             ["name:Bea", "name:Ada"], ["qty:[0-9]+"])
+        self.assertEqual(omitted, {**first, "replayed": True})
+        self.assertEqual(repeated, {**first, "replayed": True})
+        self.assertEqual(omitted["source_name"], "feed.csv")
+        self.assertEqual(len(self.store.imports("suppliers")), 1)
+        flagged = self.ingest(b"id,name,qty\nA,Ada,3\nA,Bea,3\n", "parts")
+        with patch("datatrail.store.parse_csv", side_effect=AssertionError("parsed")):
+            self.assertEqual(self.ingest(b"id,name,qty\nA,Ada,3\nA,Bea,3\n", "parts")["replayed"], True)
+        self.assertEqual(flagged["rejected_count"], 2)
+
+    def test_same_bytes_are_not_a_retry_when_the_key_or_rules_differ(self):
+        content = b"id,name\nA,Ada\n"
+        self.ingest(content, types=["name:integer"])
+        for key, types, patterns, message in (
+                ("name", None, None, "key column"),
+                ("id", ["name:decimal"], None, "column types"),
+                ("id", None, ["name:A.*"], "value rules")):
+            with self.subTest(message=message), self.assertRaisesRegex(Conflict, message):
+                self.store.import_csv("suppliers", key, content, "feed.csv", types, None, None, patterns)
+        with patch("datatrail.store.parse_csv", wraps=parse_csv) as parsed:
+            second = self.ingest(b"id,name\nA,Ada Lovelace\n")
+        self.assertEqual(parsed.call_count, 1)
+        self.assertEqual((second["version"], second["replayed"]), (2, False))
+        self.assertEqual(len(self.store.imports("suppliers")), 2)
+
+    def test_exact_retry_does_not_wait_for_a_writer(self):
+        content = b"id,name\nA,Ada\n"
+        first = self.ingest(content)
+        with closing(self.store.connect()) as held:
+            held.execute("BEGIN IMMEDIATE")
+            pool = ThreadPoolExecutor(max_workers=1)
+            future = pool.submit(self.store.import_csv, "suppliers", "id", content, "other.csv")
+            try:
+                retry = future.result(timeout=2)
+            finally:
+                held.rollback()
+                pool.shutdown(wait=True)
+        self.assertEqual(retry, {**first, "replayed": True})
 
     def test_dataset_key_cannot_change(self):
         self.ingest()

@@ -41,6 +41,20 @@ class ApiTests(unittest.TestCase):
         self.assertIn("attachment", source.headers["content-disposition"])
         self.assertEqual(self.client.get(response.headers["location"]).json()["id"], identifier)
 
+    def test_exact_upload_retry_does_not_parse_the_file_again(self):
+        content = b"id,name\nA,Ada\n"
+        first = self.upload(content, source_name="before.csv")
+        self.assertEqual(first.status_code, 201, first.text)
+        with patch("datatrail.store.parse_csv", side_effect=AssertionError("parsed")):
+            replay = self.upload(content, source_name="after.csv")
+        self.assertEqual(replay.status_code, 200, replay.text)
+        body = replay.json()
+        self.assertTrue(body["replayed"])
+        self.assertEqual((body["id"], body["source_name"]), (first.json()["id"], "before.csv"))
+        changed = self.upload(b"id,name\nA,Ann\n")
+        self.assertEqual(changed.status_code, 201, changed.text)
+        self.assertFalse(changed.json()["replayed"])
+
     def test_diff_and_trace_share_cli_storage(self):
         store = Store(self.database)
         before = store.import_csv("suppliers", "id", b"id,name\nA,Ada\n", "before.csv")
