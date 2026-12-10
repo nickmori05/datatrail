@@ -66,12 +66,23 @@ def main():
         duplicates = request(base, f"/imports/{messy['id']}/records?issue=duplicate_key")
         assert [row["number"] for row in duplicates] == [2, 3], duplicates
         request(base, f"/imports/{messy['id']}/records?issue=unknown", expected=422)
+        flagged = request(base, f"/imports/{messy['id']}/records?flagged=true&format=csv", raw=True).decode()
+        assert flagged.splitlines() == ["record,line,issues,failed_rules,supplier_id,name,city,status",
+                                        "2,3,duplicate_key,,S002,Harbor Tools,Boston,active",
+                                        "3,4,duplicate_key,, S002 ,Harbor Tools,Chicago,active",
+                                        "4,5,missing_key,,,Unknown Supplier,Austin,active",
+                                        "5,6,column_count,,S005,Short Row,,"], flagged
+        request(base, f"/imports/{messy['id']}/records?format=csv&limit=5", expected=422)
         invoice_bytes = (ROOT / "examples/invoices.csv").read_bytes()
-        typed = "/datasets/invoices/imports?key=invoice_id&type=amount:decimal&type=due_date:date"
+        typed = "/datasets/invoices/imports?key=invoice_id&type=amount:decimal&type=due_date:date&min=amount:0"
         invoices = request(base, typed, invoice_bytes, expected=201)
-        assert (invoices["rejected_count"], invoices["issue_counts"]["invalid_value"]) == (2, 2), invoices
+        assert (invoices["rejected_count"], invoices["issue_counts"]["invalid_value"]) == (3, 3), invoices
+        assert invoices["rules"]["minimum"] == {"amount": "0"}, invoices
         invalid = request(base, f"/imports/{invoices['id']}/records?issue=invalid_value")
-        assert [row["invalid_columns"] for row in invalid] == [["amount"], ["due_date"]], invalid
+        assert [row["failed_rules"] for row in invalid] == [{"amount": ["type"]}, {"due_date": ["type"]},
+                                                            {"amount": ["min"]}], invalid
+        request(base, "/datasets/invoices/imports?key=invoice_id&max=amount:5000", invoice_bytes, expected=409)
+        request(base, "/datasets/other/imports?key=invoice_id&min=amount:0", invoice_bytes, expected=400)
         request(base, "/datasets/invoices/imports?key=invoice_id&type=amount:integer", invoice_bytes, expected=409)
         request(base, "/datasets/other/imports?key=invoice_id&type=amount:money", invoice_bytes, expected=400)
         contact_bytes = (ROOT / "examples/contacts.csv").read_bytes()
@@ -83,6 +94,11 @@ def main():
         failed = request(base, f"/imports/{contacts['id']}/records?flagged=true")
         assert [row["failed_rules"] for row in failed] == [{"email": ["required"]}, {"supplier_id": ["pattern"]},
                                                            {"region": ["allowed"]}], failed
+        region = request(base, f"/imports/{contacts['id']}/records?column=region")
+        assert [row["number"] for row in region] == [4], region
+        both = request(base, f"/imports/{contacts['id']}/records?column=email&column=supplier_id&rule=pattern")
+        assert [row["number"] for row in both] == [3], both
+        request(base, f"/imports/{contacts['id']}/records?column=regoin", expected=400)
         request(base, "/datasets/contacts/imports?key=contact_id&required=region", contact_bytes, expected=409)
         request(base, "/datasets/other/imports?key=contact_id&pattern=email:(", contact_bytes, expected=400)
         request(base, f"/diff?before={before['id']}&after={messy['id']}", expected=409)
@@ -95,6 +111,9 @@ def main():
         until = request(base, f"/datasets/suppliers/changes?until={after['version']}")
         assert (until["before_id"], until["skipped_flagged"]) == (before["id"], []), until
         request(base, f"/datasets/suppliers/changes?until={messy['version']}", expected=409)
+        ignoring = request(base, "/datasets/suppliers/changes?ignore=city&ignore=status")
+        assert (ignoring["ignored"], ignoring["counts"]["changed"]) == (["city", "status"], 0), ignoring
+        request(base, "/datasets/suppliers/changes?ignore=supplier_id", expected=400)
         export = request(base, "/datasets/suppliers/changes?format=csv&kind=changed", raw=True).decode()
         assert export == ("key,kind,field,before,after,before_record,after_record\r\n"
                           "S002,changed,city,Boston,Chicago,2,2\r\n"), export
@@ -107,6 +126,14 @@ def main():
                          "N1,changed,note,ok,\"'=HYPERLINK(\"\"http://example.invalid\"\")\",1,1\r\n"
                          "N2,changed,note,-5,Zo\u00eb,2,2\r\n").encode(), sheet
         request(base, "/datasets/notes/changes?spreadsheet=true", expected=422)
+        parts_bytes = (ROOT / "examples/parts-eu.csv").read_bytes()
+        wrong = request(base, "/datasets/parts/imports?key=sku", parts_bytes, expected=400)
+        assert "set the delimiter to semicolon" in wrong["detail"], wrong
+        parts = request(base, "/datasets/parts/imports?key=sku&delimiter=semicolon", parts_bytes, expected=201)
+        assert (parts["delimiter"], parts["row_count"], parts["rejected_count"]) == ("semicolon", 3, 0), parts
+        rows = request(base, f"/imports/{parts['id']}/records")
+        assert rows[2]["data"]["description"] == "Lock nuts; nylon insert", rows
+        assert request(base, f"/imports/{parts['id']}/source", raw=True) == parts_bytes
         # Above the old 10,000-record limit, and many read batches long.
         bulk, rows = "/datasets/bulk/imports?key=id", 30_000
         for flip in (0, 1):
@@ -131,11 +158,14 @@ def main():
                                                      "unchanged": 1}, summary
         assert summary["versions"][0]["issue_counts"]["duplicate_key"] == 2, summary
         request(base, "/datasets/missing/summary", expected=404)
+        quiet = request(base, "/datasets/suppliers/summary?ignore=city")
+        assert quiet["versions"][1]["changes"]["changed"] == 0, quiet
         datasets = json.loads(run("exec", "-T", "api", "python", "-m", "datatrail", "datasets"))
         assert {item["name"]: item["import_count"] for item in datasets} == {
-            "bulk": 2, "contacts": 1, "invoices": 1, "notes": 2, "suppliers": 3}, datasets
-        print("HTTP imports, retries, quality, type and value rule checks, diffs, plain, spreadsheet and large CSV "
-              "exports, latest changes, provenance, key history, dataset summaries and CLI reads passed.", flush=True)
+            "bulk": 2, "contacts": 1, "invoices": 1, "notes": 2, "parts": 1, "suppliers": 3}, datasets
+        print("HTTP imports, retries, quality, type, value rule and range checks, rule filters, delimiters, diffs, "
+              "plain, spreadsheet, large and flagged record CSV exports, latest changes, ignored columns, "
+              "provenance, key history, dataset summaries and CLI reads passed.", flush=True)
 
         run("up", "--detach", "--force-recreate", "--wait", "--wait-timeout", "45", "api")
         base = endpoint()

@@ -67,6 +67,23 @@ class CliTests(unittest.TestCase):
         _, output, _ = self.call("imports", "suppliers")
         self.assertEqual(len(json.loads(output)), 2)
 
+    def test_import_delimiter_option_reads_semicolon_files(self):
+        source = str(ROOT / "examples" / "parts-eu.csv")
+        code, output, errors = self.call("import", "parts", source, "--key", "sku")
+        self.assertEqual((code, output), (2, ""))
+        self.assertIn("set the delimiter to semicolon", errors)
+        code, output, errors = self.call("import", "parts", source, "--key", "sku", "--delimiter", "semicolon")
+        self.assertEqual(code, 0, errors)
+        result = json.loads(output)
+        self.assertEqual((result["delimiter"], result["headers"], result["row_count"]),
+                         ("semicolon", ["sku", "description", "unit_price", "warehouse"], 3))
+        _, output, _ = self.call("records", str(result["id"]))
+        self.assertEqual([row["data"]["description"] for row in json.loads(output)],
+                         ["Hex bolts, M8", "Washers, M8", "Lock nuts; nylon insert"])
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as raised:
+            self.call("import", "parts", source, "--key", "sku", "--delimiter", ";")
+        self.assertEqual(raised.exception.code, 2)
+
     def test_records_issue_option_lists_rows_with_that_code(self):
         _, output, _ = self.import_example("suppliers-messy.csv")
         identifier = str(json.loads(output)["id"])
@@ -104,7 +121,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(code, 1, errors)
         result = json.loads(output)
         self.assertEqual(result["rules"], {"required": ["email"], "allowed": {"region": ["east", "west"]},
-                                           "patterns": {"supplier_id": "S[0-9]{3}"}})
+                                           "patterns": {"supplier_id": "S[0-9]{3}"}, "minimum": {}, "maximum": {}})
         self.assertEqual((result["issue_counts"]["missing_value"], result["issue_counts"]["invalid_value"]), (1, 2))
         _, output, _ = self.call("records", str(result["id"]), "--flagged")
         self.assertEqual([(row["number"], row["issues"], row["failed_rules"]) for row in json.loads(output)], [
@@ -114,6 +131,28 @@ class CliTests(unittest.TestCase):
                               (("--pattern", "email:["), "not a valid regular expression"),
                               (("--allow", "region"), "COLUMN:VALUE")):
             code, output, errors = self.call("import", "contacts", source, "--key", "contact_id", *args)
+            self.assertEqual((code, output), (2, ""))
+            self.assertIn(message, errors)
+
+    def test_import_range_options_flag_values_outside_the_bounds(self):
+        source = str(ROOT / "examples" / "invoices.csv")
+        typed = ("--type", "amount:decimal", "--type", "due_date:date")
+        code, output, errors = self.call("import", "invoices", source, "--key", "invoice_id", *typed,
+                                         "--min", "amount:0.00", "--max", "due_date:2026-10-31")
+        self.assertEqual(code, 1, errors)
+        result = json.loads(output)
+        self.assertEqual((result["rules"]["minimum"], result["rules"]["maximum"]),
+                         ({"amount": "0"}, {"due_date": "2026-10-31"}))
+        _, output, _ = self.call("records", str(result["id"]), "--flagged")
+        self.assertEqual([(row["number"], row["failed_rules"]) for row in json.loads(output)], [
+            (3, {"amount": ["type"]}), (4, {"due_date": ["type"]}), (5, {"due_date": ["max"]}),
+            (6, {"amount": ["min"], "due_date": ["max"]})])
+        for args, message in ((("--min", "amount:1"), "value rules cannot change"),
+                              (("--min", "invoice_id:A"), "needs a column type"),
+                              (("--max", "amount:ten"), "must be a valid decimal"),
+                              (("--min", "amount:5", "--max", "amount:1"), "above its maximum")):
+            code, output, errors = self.call("import", "fresh" if "cannot" not in message else "invoices", source,
+                                             "--key", "invoice_id", *typed, *args)
             self.assertEqual((code, output), (2, ""))
             self.assertIn(message, errors)
 
@@ -233,6 +272,89 @@ class CliTests(unittest.TestCase):
         code, output, _ = self.call("diff", "1", "2", "--limit", "1")
         self.assertEqual((code, len(json.loads(output)["changes"])), (0, 1))
 
+    def test_ignore_option_leaves_columns_out_of_every_comparison(self):
+        for fixture in ("suppliers-before.csv", "suppliers-after.csv"):
+            self.import_example(fixture)
+        code, output, errors = self.call("changes", "suppliers", "--ignore", "city", "--ignore", "status")
+        self.assertEqual(code, 0, errors)
+        result = json.loads(output)
+        self.assertEqual((result["ignored"], result["counts"]), (["city", "status"], {
+            "added": 1, "removed": 1, "changed": 0, "unchanged": 2}))
+        self.assertEqual(result["changes"][0]["fields"], {"name": {"before": "Elm Packaging", "after": None},
+                                                          "supplier_id": {"before": "S003", "after": None}})
+        _, output, _ = self.call("diff", "1", "2", "--ignore", "city", "--format", "csv")
+        rows = list(csv.reader(io.StringIO(output, newline="")))
+        self.assertEqual(sorted({(row[0], row[2]) for row in rows[1:]}), [
+            ("S003", "name"), ("S003", "status"), ("S003", "supplier_id"), ("S004", "name"), ("S004", "status"),
+            ("S004", "supplier_id")])
+        _, output, _ = self.call("history", "suppliers", "S002", "--ignore", "city")
+        self.assertEqual([event["kind"] for event in json.loads(output)["events"]], ["added"])
+        _, output, _ = self.call("summary", "suppliers", "--ignore", "city")
+        self.assertEqual(json.loads(output)["versions"][0]["changes"]["unchanged"], 2)
+        for args, message in ((("changes", "suppliers", "--ignore", "supplier_id"), "key column cannot be ignored"),
+                              (("summary", "suppliers", "--ignore", "town"), "Column 'town' is not in any version")):
+            code, output, errors = self.call(*args)
+            self.assertEqual((code, output), (2, ""))
+            self.assertIn(message, errors)
+
+    def test_records_export_flagged_rows_as_csv(self):
+        _, output, _ = self.import_example("suppliers-messy.csv")
+        identifier = str(json.loads(output)["id"])
+        code, output, errors = self.call("records", identifier, "--flagged", "--format", "csv")
+        self.assertEqual((code, errors), (0, ""))
+        self.assertEqual(list(csv.reader(io.StringIO(output, newline=""))), [
+            ["record", "line", "issues", "failed_rules", "supplier_id", "name", "city", "status"],
+            ["2", "3", "duplicate_key", "", "S002", "Harbor Tools", "Boston", "active"],
+            ["3", "4", "duplicate_key", "", " S002 ", "Harbor Tools", "Chicago", "active"],
+            ["4", "5", "missing_key", "", "", "Unknown Supplier", "Austin", "active"],
+            ["5", "6", "column_count", "", "S005", "Short Row", "", ""]])
+        code, output, _ = self.call("records", identifier, "--issue", "missing_key", "--format", "csv",
+                                    "--spreadsheet")
+        self.assertEqual((code, output), (0, "\ufeffrecord,line,issues,failed_rules,supplier_id,name,city,status\r\n"
+                                                "4,5,missing_key,,,Unknown Supplier,Austin,active\r\n"))
+        for args, message in ((("--format", "csv", "--limit", "5"), "every record; leave out --limit"),
+                              (("--spreadsheet",), "--spreadsheet only applies to --format csv")):
+            code, output, errors = self.call("records", identifier, *args)
+            self.assertEqual((code, output), (2, ""))
+            self.assertIn(message, errors)
+        code, output, errors = self.call("records", "999", "--format", "csv")
+        self.assertEqual((code, output), (2, ""))
+        self.assertIn("does not exist", errors)
+
+    def test_records_column_and_rule_options_list_rows_that_broke_them(self):
+        source = str(ROOT / "examples" / "contacts.csv")
+        _, output, _ = self.call("import", "contacts", source, "--key", "contact_id", "--required", "email",
+                                 "--allow", "region:east", "--allow", "region:west", "--pattern",
+                                 "supplier_id:S[0-9]{3}")
+        identifier = str(json.loads(output)["id"])
+        for args, expected in ((("--column", "region"), [4]), (("--rule", "required"), [2]),
+                               (("--column", "email", "--column", "supplier_id"), [2, 3]),
+                               (("--column", "region", "--rule", "pattern"), []),
+                               (("--rule", "allowed", "--rule", "pattern", "--limit", "1"), [3])):
+            with self.subTest(args=args):
+                code, output, errors = self.call("records", identifier, *args)
+                self.assertEqual(code, 0, errors)
+                self.assertEqual([row["number"] for row in json.loads(output)], expected)
+        code, output, errors = self.call("records", identifier, "--column", "email", "--format", "csv")
+        self.assertEqual(code, 0, errors)
+        self.assertEqual(output.splitlines()[1:], ['2,3,missing_value,"{""email"":[""required""]}",C02,S002,,east'])
+        code, output, errors = self.call("records", identifier, "--column", "regoin")
+        self.assertEqual((code, output), (2, ""))
+        self.assertIn("Column 'regoin' is not one of this import's columns", errors)
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+            main(["--database", str(self.database), "records", identifier, "--rule", "range"])
+        self.assertEqual(error.exception.code, 2)
+
+    def test_rule_failures_export_as_compact_json(self):
+        source = str(ROOT / "examples" / "contacts.csv")
+        _, output, _ = self.call("import", "contacts", source, "--key", "contact_id", "--required", "email",
+                                 "--allow", "region:east", "--allow", "region:west")
+        code, output, errors = self.call("records", str(json.loads(output)["id"]), "--flagged", "--format", "csv")
+        self.assertEqual(code, 0, errors)
+        rows = list(csv.reader(io.StringIO(output, newline="")))
+        self.assertEqual([row[:4] for row in rows[1:]], [["2", "3", "missing_value", '{"email":["required"]}'],
+                                                         ["4", "5", "invalid_value", '{"region":["allowed"]}']])
+
     def test_csv_export_is_utf8_with_crlf_whatever_the_console_encoding(self):
         for name, content in (("before.csv", "id,name\nA,Ada\n"), ("after.csv", "id,name\nA,Zoë\n")):
             source = self.database.with_name(name)
@@ -279,14 +401,22 @@ class CliTests(unittest.TestCase):
         latest = demo["latest_changes"]
         self.assertEqual([item["version"] for item in latest["skipped_flagged"]], [3])
         self.assertEqual([change["key"] for change in latest["changes"]], ["S002"])
+        ignoring = demo["changes_ignoring_city"]
+        self.assertEqual((ignoring["ignored"], ignoring["counts"]["changed"]), (["city"], 0))
         summary = demo["supplier_summary"]
         self.assertEqual([(item["version"], item["clean"]) for item in summary["versions"]],
                          [(3, False), (2, True), (1, True)])
         self.assertEqual(summary["versions"][1]["changes"]["changed"], 1)
         self.assertEqual([(row["number"], row["invalid_columns"]) for row in demo["invalid_values"]],
-                         [(3, ["amount"]), (4, ["due_date"])])
+                         [(3, ["amount"]), (4, ["due_date"]), (6, ["amount"])])
         self.assertEqual([(row["number"], row["failed_rules"]) for row in demo["rule_failures"]], [
             (2, {"email": ["required"]}), (3, {"supplier_id": ["pattern"]}), (4, {"region": ["allowed"]})])
+        self.assertEqual([(row["number"], row["failed_rules"]) for row in demo["region_failures"]],
+                         [(4, {"region": ["allowed"]})])
+        self.assertEqual([row[:3] for row in demo["flagged_csv"]], [
+            ["record", "line", "issues"], ["2", "3", "duplicate_key"], ["3", "4", "duplicate_key"],
+            ["4", "5", "missing_key"], ["5", "6", "column_count"]])
+        self.assertEqual([row["data"]["unit_price"] for row in demo["semicolon_records"]], ["0,42", "0,05", "0,31"])
         self.assertEqual(demo["changes_csv"][:2], [["key", "kind", "field", "before", "after", "before_record",
                                                     "after_record"], ["S002", "changed", "city", "Boston", "Chicago",
                                                                       "2", "2"]])

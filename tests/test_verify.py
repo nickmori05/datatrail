@@ -50,6 +50,12 @@ class VerifyTests(VerifyTestCase):
         self.assertEqual(result["imports"][0]["source_name"], "flagged.csv")
         self.assertEqual(self.flagged["rejected_count"], 5)
 
+    def test_imports_verify_with_their_own_delimiter(self):
+        self.store.import_csv("eu", "sku", b"sku;price\nA;0,42\nB;1,05\n", "eu.csv", delimiter="semicolon")
+        self.store.import_csv("eu", "sku", b"sku\tprice\nA\t0,42\n", "eu.tsv", delimiter="tab")
+        result = self.store.verify("eu")
+        self.assertEqual((result["checked"], result["failed"]), (2, 0))
+
     def test_a_changed_source_fails_its_hash_and_reparse(self):
         self.execute("UPDATE imports SET source = ? WHERE id = ?", CLEAN.replace(b"Bob", b"Rob"), self.clean["id"])
         sha, records = self.problems(self.clean["id"])

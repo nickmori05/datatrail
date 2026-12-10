@@ -59,18 +59,19 @@ def record_problems(stored, parsed) -> dict | None:
 
 
 def verify_import(connect, saved: dict, source: bytes, key_column: str, types: dict, rules: dict,
-                  batch: int) -> list[dict]:
+                  batch: int, delimiter: str = "comma") -> list[dict]:
     """Every way one saved import disagrees with its source bytes; an empty list means it verified.
 
     `saved` holds the import's stored `sha256`, `headers` and record counts. The source is parsed again with the
-    dataset's key column, types and value rules, which cannot change, so a faithful import parses identically.
+    dataset's key column, types and value rules, which cannot change, and the import's own `delimiter`, so a
+    faithful import parses identically.
     """
     problems = []
     digest = hashlib.sha256(source).hexdigest()
     if digest != saved["sha256"]:
         problems.append({"check": "sha256", "detail": f"The source bytes hash to {digest}, not the saved SHA-256."})
     try:
-        headers, rows = parse_csv(source, key_column, types, rules)
+        headers, rows = parse_csv(source, key_column, types, rules, delimiter)
     except InvalidInput as error:
         return [*problems, {"check": "parse", "detail": f"The source file no longer imports: {error}"}]
     if headers != saved["headers"]:
