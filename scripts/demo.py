@@ -47,12 +47,15 @@ def main():
                        expected=1)
         failures = cli("records", str(contacts["id"]), "--flagged")
         region_failures = cli("records", str(contacts["id"]), "--column", "region")
+        parts = cli("import", "parts", "examples/parts-eu.csv", "--key", "sku", "--delimiter", "semicolon")
+        semicolon = cli("records", str(parts["id"]))
         print(json.dumps({"comparison": comparison, "flagged_records": flags, "issue_counts": issues,
                           "supplier_trail": trail, "supplier_history": history, "latest_changes": latest,
                           "changes_ignoring_city": ignoring,
                           "supplier_summary": summary,
                           "invalid_values": invalid, "rule_failures": failures, "changes_csv": export,
-                          "flagged_csv": flagged_csv, "region_failures": region_failures}, indent=2))
+                          "flagged_csv": flagged_csv, "region_failures": region_failures,
+                          "semicolon_records": semicolon}, indent=2))
 
 
 if __name__ == "__main__":
