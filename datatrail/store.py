@@ -131,8 +131,9 @@ class Store:
         """Save a CSV file as the dataset's next version, or return the existing import for identical bytes.
 
         The dataset is created on first use with this key column, column types and value rules (`required`,
-        `allowed`, `patterns`, `minimum` and `maximum`, see `parse_rules`); later imports must match them. The
-        result includes `replayed`, which is true for an exact retry.
+        `allowed`, `patterns`, `minimum` and `maximum`, see `parse_rules`); later imports must match them.
+        Identical bytes with those same settings return the saved import (`replayed` true) without parsing
+        the file again. A different key column, types or rules is a conflict even when the bytes match.
         """
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", dataset):
             raise InvalidInput("Dataset names must be 1–64 letters, digits, hyphens or underscores, "
@@ -143,19 +144,36 @@ class Store:
         types = parse_column_types(column_types) if column_types else None
         given = (required or [], allowed or [], patterns or [], minimum or [], maximum or [])
         rules = parse_rules(*given) if any(given) else None
-        if types is None or rules is None:
-            with closing(self.connect()) as connection:
-                saved = connection.execute(
-                    "SELECT column_types_json, rules_json FROM datasets WHERE name = ?", (dataset,)
-                ).fetchone()
-            if types is None:
-                types = json.loads(saved["column_types_json"]) if saved else {}
-            if rules is None:
-                rules = saved_rules(json.loads(saved["rules_json"]) if saved else {})
-        # Bounds are checked and spelled one way once types are known, so equal ranges compare equal.
+        # An exact retry is decided from the saved hash before the file is parsed. Parsing would throw its
+        # result away, and taking the write lock here would wait out any import already in progress.
+        digest = hashlib.sha256(content).hexdigest()
+        saved = None
+        with closing(self.connect()) as connection:
+            row = connection.execute(
+                "SELECT id, key_column, column_types_json, rules_json FROM datasets WHERE name = ?", (dataset,)
+            ).fetchone()
+            if row is not None:
+                saved = {"id": row["id"], "key_column": row["key_column"],
+                         "column_types": json.loads(row["column_types_json"]),
+                         "rules": saved_rules(json.loads(row["rules_json"]))}
+                if rules is not None:
+                    # Bounds are checked and spelled one way once types are known, so equal ranges compare equal.
+                    rules = check_ranges(types if types is not None else saved["column_types"], rules)
+                same_settings = (saved["key_column"] == key_column
+                                 and (types is None or types == saved["column_types"])
+                                 and (rules is None or rules == saved["rules"]))
+                if same_settings:
+                    previous = connection.execute(
+                        "SELECT id FROM imports WHERE dataset_id = ? AND sha256 = ?", (saved["id"], digest)
+                    ).fetchone()
+                    if previous is not None:
+                        return {**self._import(connection, previous["id"]), "replayed": True}
+        if types is None:
+            types = saved["column_types"] if saved else {}
+        if rules is None:
+            rules = saved["rules"] if saved else saved_rules({})
         rules = check_ranges(types, rules)
         headers, rows = parse_csv(content, key_column, types, rules)
-        digest = hashlib.sha256(content).hexdigest()
         accepted = sum(not row.issues for row in rows)
         with closing(self.connect()) as connection, connection:
             connection.execute("BEGIN IMMEDIATE")

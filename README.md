@@ -117,9 +117,10 @@ Interactive docs are at `http://127.0.0.1:8000/docs`. The API reads the same
 | GET | `/health/live` | Check that the API is responding |
 | GET | `/health/ready` | Check that the import table is readable |
 
-Uploads return `201`, or `200` for an exact retry, with a `Location` header for
-the import. An import with flagged rows is still saved; check `rejected_count`
-and `issue_counts` in the response. Lists and diffs accept `limit` and `offset`.
+Uploads return `201`, or `200` for an exact retry of bytes already stored for
+that dataset, with a `Location` header for the import. The retry is not parsed
+again. An import with flagged rows is still saved; check `rejected_count` and
+`issue_counts` in the response. Lists and diffs accept `limit` and `offset`.
 
 | Status | Meaning |
 | --- | --- |
@@ -176,8 +177,12 @@ local one.
 - Blank lines are skipped. A header-only file is a valid empty snapshot.
 - Importing identical bytes into the same dataset again returns the original
   import with `replayed: true`, keeping its first source name and timestamp.
-  Any other change, even whitespace, creates a new version. Versions follow
-  import order, not dates inside the files.
+  That is decided from the saved hash before the file is parsed again, so a
+  retry does not re-check every cell and does not wait for an import that is
+  already writing. It still has to name the same key column, column types and
+  value rules; a different set is a conflict. Any other change to the bytes,
+  even whitespace, creates a new version. Versions follow import order, not
+  dates inside the files.
 
 ## Column types
 
@@ -222,7 +227,12 @@ repeatable on `import` and in the upload query string:
 - Columns, values and patterns are trimmed, since cells are trimmed before they
   are checked. Matching is exact and case-sensitive; use `(?i)` in a pattern to
   ignore case. Patterns use Python's `re` syntax and must match the whole value,
-  so `S[0-9]{3}` accepts `S001` but not `S0011`. An invalid pattern is a `400`.
+  so `S[0-9]{3}` accepts `S001` but not `S0011`. An invalid pattern is a `400`,
+  as is one that nests repetition, such as `(a+)+` or `(a|aa)+`. That shape
+  makes Python try every way to split a value and can hold up the import.
+  Repeating a single piece is fine, including an optional tail such as
+  `[0-9]+(\.[0-9]+)?`, and so is a small bounded nest such as
+  `(\d{1,3}\.){3}\d{1,3}`. A backreference is rejected too.
 - `--min` and `--max` set inclusive bounds on a column with an `integer`,
   `decimal` or `date` type, declared on the same import or saved with the
   dataset. Numbers compare by value, so `9.50` is below `10`, and dates compare
@@ -376,6 +386,7 @@ from an imported value that already started with an apostrophe.
 | --- | --- |
 | `datatrail/ingest.py` | Parse CSV bytes and assign issue codes, before any write |
 | `datatrail/rules.py` | Column types, value rules and ranges, and the cells each one accepts |
+| `datatrail/patterns.py` | Rejecting value-rule patterns whose repetition can stall an import |
 | `datatrail/store.py` | SQLite schema setup, imports and queries |
 | `datatrail/versions.py` | Choosing the clean snapshots that `changes` compares by version |
 | `datatrail/summary.py` | Per-version quality and key change counts, computed in SQLite |
@@ -384,11 +395,13 @@ from an imported value that already started with an apostrophe.
 | `datatrail/__main__.py` | Command-line interface |
 | `datatrail/api.py` | FastAPI app and HTTP error mapping |
 
-Imports are parsed and classified first. The dataset, the import, the original
-file and all records are then written in one SQLite transaction, so a failure
-leaves nothing behind. `BEGIN IMMEDIATE` and uniqueness constraints stop
-concurrent retries from creating duplicate versions. Identity comes only from
-the key column; similar keys are never merged.
+A file that is not already stored is parsed and classified first. The dataset,
+the import, the original file and all records are then written in one SQLite
+transaction, so a failure leaves nothing behind. An exact retry is answered
+from the saved hash before that parse, and it does not take the write lock.
+`BEGIN IMMEDIATE` and uniqueness constraints stop two new imports of the same
+bytes from creating duplicate versions. Identity comes only from the key
+column; similar keys are never merged.
 
 There are no edit or delete operations. Hashes identify imported bytes but do
 not authenticate their source, and anyone with direct access to the database
@@ -446,9 +459,12 @@ check.
   number formats.
   A dataset's key column, types and value rules cannot change; use a new dataset
   name.
-- Patterns run with Python's `re`, which has no time limit. A pattern with
-  nested repetition, such as `(a+)+$`, can take very long on some values and
-  holds up that import. Only use patterns you trust.
+- Patterns run with Python's `re`. New patterns that nest repetition are
+  rejected, as described under value rules. There is still no time limit on a
+  pattern that was accepted, including one saved before that check, so a
+  dataset that already has one keeps running it on each new file. An exact
+  retry of bytes already stored does not run it again. Rules cannot be edited,
+  so the way off such a pattern is a new dataset.
 - Versions reflect import order, not dates inside the files.
 - `summary` recomputes every count on each request. Change counts run in SQLite
   without loading snapshots into Python, at roughly 15 ms per version for

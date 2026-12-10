@@ -5,6 +5,7 @@ from decimal import Context, Decimal
 import re
 
 from .errors import InvalidInput
+from .patterns import repetition_risk
 
 
 COLUMN_TYPES = ("integer", "decimal", "date")
@@ -92,6 +93,10 @@ def parse_rules(required=(), allowed=(), patterns=(), minimum=(), maximum=()) ->
             re.compile(pattern)
         except re.error as error:
             raise InvalidInput(f"Pattern for column '{column}' is not a valid regular expression: {error}.") from None
+        # Checked only when a rule is saved. A pattern already stored with the dataset is compiled as it was.
+        risk = repetition_risk(pattern)
+        if risk is not None:
+            raise InvalidInput(f"Pattern for column '{column}' can take far too long: {risk}.")
         expressions[column] = pattern
     return {"required": sorted(columns),
             "allowed": {column: sorted(values) for column, values in sorted(choices.items())},
@@ -145,7 +150,7 @@ def check_ranges(types: dict[str, str], rules: dict) -> dict:
     bounds = {}
     for side in ("minimum", "maximum"):
         bounds[side] = {}
-        for column, value in rules[side].items():
+        for column, value in rules.get(side, {}).items():
             kind = types.get(column)
             if kind is None:
                 raise InvalidInput(f"Column '{column}' needs a column type ({', '.join(COLUMN_TYPES)}) to have a "
