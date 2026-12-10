@@ -31,6 +31,10 @@ def parser():
                         help="Accept VALUE in COLUMN; repeat for each value, and other values are flagged")
     ingest.add_argument("--pattern", action="append", dest="patterns", metavar="COLUMN:PATTERN",
                         help="Flag rows whose COLUMN does not fully match the Python regular expression PATTERN")
+    ingest.add_argument("--min", action="append", dest="minimum", metavar="COLUMN:VALUE",
+                        help="Flag rows whose typed COLUMN is below VALUE (inclusive bound)")
+    ingest.add_argument("--max", action="append", dest="maximum", metavar="COLUMN:VALUE",
+                        help="Flag rows whose typed COLUMN is above VALUE (inclusive bound)")
     datasets = commands.add_parser("datasets", help="List datasets")
     imports = commands.add_parser("imports", help="List dataset snapshots")
     imports.add_argument("dataset")
@@ -67,6 +71,10 @@ def parser():
         command.add_argument("--spreadsheet", action="store_true",
                              help="With --format csv, add a byte order mark and escape values that spreadsheets "
                                   "would run as formulas")
+    for command in (summary, history, diff, changes):
+        command.add_argument("--ignore", action="append", metavar="COLUMN",
+                             help="Leave COLUMN out of the comparison, so changes only there do not count; "
+                                  "repeatable")
     for command in (datasets, imports, summary, records, trace, history, diff, changes):
         # None means "not given", so a CSV export can reject explicit pagination.
         command.add_argument("--limit", type=int, help="Results per page, 1–1000 (default 100)")
@@ -84,10 +92,11 @@ def export(store, args):
         write(table_chunks(record_columns(headers, width), record_rows(records, width), args.spreadsheet))
         return
     if args.command == "diff":
-        changes = store.diff_changes(args.before, args.after, kinds=args.kind)
+        changes = store.diff_changes(args.before, args.after, kinds=args.kind, ignore=args.ignore)
     else:
         selected = store.select_versions(args.dataset, since=args.since, until=args.until)
-        changes = store.diff_changes(selected["before_id"], selected["after_id"], kinds=args.kind)
+        changes = store.diff_changes(selected["before_id"], selected["after_id"], kinds=args.kind,
+                                     ignore=args.ignore)
         if selected["skipped_flagged"]:
             versions = ", ".join(str(item["version"]) for item in selected["skipped_flagged"])
             print(f"Warning: comparing versions {selected['before_version']} and {selected['after_version']}; "
@@ -126,14 +135,14 @@ def main(argv=None):
             with args.file.open("rb") as source:
                 content = source.read(MAX_BYTES + 1)
             result = store.import_csv(args.dataset, args.key, content, args.file.name, args.column_types,
-                                      args.required, args.allowed, args.patterns)
+                                      args.required, args.allowed, args.patterns, args.minimum, args.maximum)
             code = 1 if result["rejected_count"] else 0
         elif args.command == "datasets":
             result = store.datasets(args.limit, args.offset)
         elif args.command == "imports":
             result = store.imports(args.dataset, args.limit, args.offset)
         elif args.command == "summary":
-            result = store.summary(args.dataset, args.limit, args.offset)
+            result = store.summary(args.dataset, args.limit, args.offset, ignore=args.ignore)
         elif args.command == "show":
             result = store.get_import(args.import_id)
         elif args.command == "records":
@@ -142,12 +151,13 @@ def main(argv=None):
         elif args.command == "trace":
             result = store.trace(args.dataset, args.key, args.limit, args.offset)
         elif args.command == "history":
-            result = store.history(args.dataset, args.key, args.limit, args.offset)
+            result = store.history(args.dataset, args.key, args.limit, args.offset, ignore=args.ignore)
         elif args.command == "changes":
             result = store.latest_changes(args.dataset, args.limit, args.offset, kinds=args.kind, since=args.since,
-                                          until=args.until)
+                                          until=args.until, ignore=args.ignore)
         else:
-            result = store.diff(args.before, args.after, args.limit, args.offset, kinds=args.kind)
+            result = store.diff(args.before, args.after, args.limit, args.offset, kinds=args.kind,
+                                ignore=args.ignore)
         print(json.dumps(result, indent=2, ensure_ascii=False))
         return code
     except (InvalidInput, NotFound, Conflict, OSError, sqlite3.Error) as error:

@@ -36,10 +36,11 @@ def main():
         trail = cli("trace", "suppliers", "S002")
         history = cli("history", "suppliers", "S002")
         latest = cli("changes", "suppliers", "--kind", "changed")
+        ignoring = cli("changes", "suppliers", "--ignore", "city")
         summary = cli("summary", "suppliers")
         export = cli("changes", "suppliers", "--format", "csv", parse=lambda text: list(csv.reader(io.StringIO(text))))
         invoices = cli("import", "invoices", "examples/invoices.csv", "--key", "invoice_id",
-                       "--type", "amount:decimal", "--type", "due_date:date", expected=1)
+                       "--type", "amount:decimal", "--type", "due_date:date", "--min", "amount:0", expected=1)
         invalid = cli("records", str(invoices["id"]), "--issue", "invalid_value")
         contacts = cli("import", "contacts", "examples/contacts.csv", "--key", "contact_id", "--required", "email",
                        "--allow", "region:east", "--allow", "region:west", "--pattern", "supplier_id:S[0-9]{3}",
@@ -47,6 +48,7 @@ def main():
         failures = cli("records", str(contacts["id"]), "--flagged")
         print(json.dumps({"comparison": comparison, "flagged_records": flags, "issue_counts": issues,
                           "supplier_trail": trail, "supplier_history": history, "latest_changes": latest,
+                          "changes_ignoring_city": ignoring,
                           "supplier_summary": summary,
                           "invalid_values": invalid, "rule_failures": failures, "changes_csv": export,
                           "flagged_csv": flagged_csv}, indent=2))

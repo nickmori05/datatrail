@@ -6,8 +6,10 @@ import sqlite3
 import tempfile
 from threading import Barrier
 import unittest
+from unittest.mock import patch
 
 from datatrail.errors import Conflict, InvalidInput, NotFound
+from datatrail.ingest import parse_csv
 from datatrail.store import Store
 
 
@@ -40,6 +42,53 @@ class StoreTests(unittest.TestCase):
         retry = self.store.import_csv("suppliers", "id", b"id,name\nA,Ada\n", "renamed.csv")
         self.assertEqual(retry, {**first, "replayed": True})
         self.assertEqual(len(self.store.imports("suppliers")), 1)
+
+    def test_exact_retry_skips_parsing_when_the_saved_rules_are_repeated_or_omitted(self):
+        content = b"id,name,qty\nA,Ada,3\n"
+        first = self.store.import_csv("suppliers", "id", content, "feed.csv", ["qty:integer", "name:integer"],
+                                      None, ["name:Ada", "name:Bea"], ["qty:[0-9]+"])
+        with patch("datatrail.store.parse_csv", side_effect=AssertionError("parsed")):
+            omitted = self.store.import_csv("suppliers", "id", content, "renamed.csv")
+            repeated = self.store.import_csv("suppliers", "id", content, "again.csv",
+                                             ["name:integer", "qty:integer"], None,
+                                             ["name:Bea", "name:Ada"], ["qty:[0-9]+"])
+        self.assertEqual(omitted, {**first, "replayed": True})
+        self.assertEqual(repeated, {**first, "replayed": True})
+        self.assertEqual(omitted["source_name"], "feed.csv")
+        self.assertEqual(len(self.store.imports("suppliers")), 1)
+        flagged = self.ingest(b"id,name,qty\nA,Ada,3\nA,Bea,3\n", "parts")
+        with patch("datatrail.store.parse_csv", side_effect=AssertionError("parsed")):
+            self.assertEqual(self.ingest(b"id,name,qty\nA,Ada,3\nA,Bea,3\n", "parts")["replayed"], True)
+        self.assertEqual(flagged["rejected_count"], 2)
+
+    def test_same_bytes_are_not_a_retry_when_the_key_or_rules_differ(self):
+        content = b"id,name\nA,Ada\n"
+        self.ingest(content, types=["name:integer"])
+        for key, types, patterns, message in (
+                ("name", None, None, "key column"),
+                ("id", ["name:decimal"], None, "column types"),
+                ("id", None, ["name:A.*"], "value rules")):
+            with self.subTest(message=message), self.assertRaisesRegex(Conflict, message):
+                self.store.import_csv("suppliers", key, content, "feed.csv", types, None, None, patterns)
+        with patch("datatrail.store.parse_csv", wraps=parse_csv) as parsed:
+            second = self.ingest(b"id,name\nA,Ada Lovelace\n")
+        self.assertEqual(parsed.call_count, 1)
+        self.assertEqual((second["version"], second["replayed"]), (2, False))
+        self.assertEqual(len(self.store.imports("suppliers")), 2)
+
+    def test_exact_retry_does_not_wait_for_a_writer(self):
+        content = b"id,name\nA,Ada\n"
+        first = self.ingest(content)
+        with closing(self.store.connect()) as held:
+            held.execute("BEGIN IMMEDIATE")
+            pool = ThreadPoolExecutor(max_workers=1)
+            future = pool.submit(self.store.import_csv, "suppliers", "id", content, "other.csv")
+            try:
+                retry = future.result(timeout=2)
+            finally:
+                held.rollback()
+                pool.shutdown(wait=True)
+        self.assertEqual(retry, {**first, "replayed": True})
 
     def test_dataset_key_cannot_change(self):
         self.ingest()
@@ -211,6 +260,44 @@ class StoreTests(unittest.TestCase):
         for kinds in (["unchanged"], ["moved"]):
             with self.assertRaisesRegex(InvalidInput, "Change kinds"):
                 self.store.diff(before["id"], after["id"], kinds=kinds)
+
+    def test_ignored_columns_are_left_out_of_counts_changes_and_schema(self):
+        before = self.ingest(b"id,name,synced_at,etag\nA,Ada,2026-01-01,x1\nB,Bob,2026-01-01,x2\nC,Cam,2026-01-01,x3\n")
+        after = self.ingest(b"id,name,synced_at,batch\nA,Ada,2026-02-01,7\nB,Bill,2026-02-01,7\nD,Dee,2026-02-01,7\n")
+        full = self.store.diff(before["id"], after["id"])
+        self.assertEqual((full["ignored"], full["counts"]["changed"]), ([], 2))
+        diff = self.store.diff(before["id"], after["id"], ignore=[" synced_at", "batch", "etag", "batch"])
+        self.assertEqual(diff["ignored"], ["batch", "etag", "synced_at"])
+        self.assertEqual(diff["counts"], {"added": 1, "removed": 1, "changed": 1, "unchanged": 1})
+        self.assertEqual(diff["schema"], {"added": [], "removed": []})
+        self.assertEqual([(change["key"], change["kind"], change["fields"]) for change in diff["changes"]], [
+            ("B", "changed", {"name": {"before": "Bob", "after": "Bill"}}),
+            ("C", "removed", {"id": {"before": "C", "after": None}, "name": {"before": "Cam", "after": None}}),
+            ("D", "added", {"id": {"before": None, "after": "D"}, "name": {"before": None, "after": "Dee"}})])
+        partial = self.store.diff(before["id"], after["id"], ignore=["synced_at"])
+        self.assertEqual((partial["counts"]["changed"], partial["schema"]),
+                         (2, {"added": ["batch"], "removed": ["etag"]}))
+        noisy = ["synced_at", "batch", "etag"]
+        exported = list(self.store.diff_changes(before["id"], after["id"], kinds=["changed"], ignore=noisy))
+        self.assertEqual(exported, diff["changes"][:1])
+        latest = self.store.latest_changes("suppliers", kinds=["changed"], ignore=noisy)
+        self.assertEqual((latest["ignored"], latest["changes"]), (diff["ignored"], diff["changes"][:1]))
+
+    def test_ignored_columns_must_exist_in_the_dataset_and_cannot_be_the_key(self):
+        before = self.ingest(b"id,name\nA,Ada\n")
+        after = self.ingest(b"id,name,city\nA,Ada,Reno\n")
+        self.ingest(b"id,name\nA,Ada\n", dataset="other")
+        self.ingest(b"id,name\nA,Ada Lovelace\n", dataset="other")
+        self.assertEqual(self.store.diff(before["id"], after["id"], ignore=["city"])["counts"]["unchanged"], 1)
+        for ignore, message in ((["id"], "key column cannot be ignored"), (["town"], "Column 'town' is not in any"),
+                                ([" "], "nonempty column names"), ([None], "nonempty column names"),
+                                ("city", "must be a list")):
+            with self.subTest(ignore=ignore), self.assertRaisesRegex(InvalidInput, message):
+                self.store.diff(before["id"], after["id"], ignore=ignore)
+        with self.assertRaisesRegex(InvalidInput, "not in any version of dataset 'other'"):
+            self.store.latest_changes("other", ignore=["city"])
+        with self.assertRaises(NotFound):
+            self.store.latest_changes("missing", ignore=["city"])
 
     def test_latest_changes_compares_newest_clean_snapshots_and_reports_skipped_flags(self):
         self.ingest(b"id,name\nA,Ada\n")
