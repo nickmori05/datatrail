@@ -7,8 +7,9 @@ import sqlite3
 import sys
 
 from .errors import Conflict, InvalidInput, NotFound
-from .export import csv_chunks
+from .export import csv_chunks, record_columns, record_rows, table_chunks
 from .ingest import DELIMITERS, ISSUE_CODES, MAX_BYTES
+from .rules import RULE_NAMES
 from .store import CHANGE_KINDS, Store, default_database
 
 
@@ -33,6 +34,10 @@ def parser():
                         help="Accept VALUE in COLUMN; repeat for each value, and other values are flagged")
     ingest.add_argument("--pattern", action="append", dest="patterns", metavar="COLUMN:PATTERN",
                         help="Flag rows whose COLUMN does not fully match the Python regular expression PATTERN")
+    ingest.add_argument("--min", action="append", dest="minimum", metavar="COLUMN:VALUE",
+                        help="Flag rows whose typed COLUMN is below VALUE (inclusive bound)")
+    ingest.add_argument("--max", action="append", dest="maximum", metavar="COLUMN:VALUE",
+                        help="Flag rows whose typed COLUMN is above VALUE (inclusive bound)")
     datasets = commands.add_parser("datasets", help="List datasets")
     imports = commands.add_parser("imports", help="List dataset snapshots")
     imports.add_argument("dataset")
@@ -45,6 +50,12 @@ def parser():
     records.add_argument("--flagged", action="store_true")
     records.add_argument("--issue", action="append", choices=ISSUE_CODES,
                          help="Only list flagged rows with this issue code; repeatable")
+    records.add_argument("--column", action="append", dest="columns", metavar="COLUMN",
+                         help="Only list rows that broke a type or value rule in COLUMN; repeatable")
+    records.add_argument("--rule", action="append", dest="rules", choices=RULE_NAMES,
+                         help="Only list rows that broke this rule, in any listed column; repeatable")
+    records.add_argument("--format", choices=("json", "csv"), default="json",
+                         help="csv writes every listed record with its issues, failed rules and original cells")
     trace = commands.add_parser("trace", help="Trace an exact normalized key through snapshots")
     trace.add_argument("dataset")
     trace.add_argument("key")
@@ -63,9 +74,14 @@ def parser():
                              help="Only list this kind of change; repeatable")
         command.add_argument("--format", choices=("json", "csv"), default="json",
                              help="csv writes every listed change, one row per changed field, without counts")
+    for command in (records, diff, changes):
         command.add_argument("--spreadsheet", action="store_true",
                              help="With --format csv, add a byte order mark and escape values that spreadsheets "
                                   "would run as formulas")
+    for command in (summary, history, diff, changes):
+        command.add_argument("--ignore", action="append", metavar="COLUMN",
+                             help="Leave COLUMN out of the comparison, so changes only there do not count; "
+                                  "repeatable")
     for command in (datasets, imports, summary, records, trace, history, diff, changes):
         # None means "not given", so a CSV export can reject explicit pagination.
         command.add_argument("--limit", type=int, help="Results per page, 1–1000 (default 100)")
@@ -74,19 +90,30 @@ def parser():
 
 
 def export(store, args):
-    """Write every requested change as CSV to stdout, warning on stderr about skipped flagged versions."""
+    """Write every requested record or change as CSV to stdout, warning on stderr about skipped flagged versions."""
     if args.limit is not None or args.offset is not None:
-        raise InvalidInput("CSV exports include every change; leave out --limit and --offset.")
+        noun = "record" if args.command == "records" else "change"
+        raise InvalidInput(f"CSV exports include every {noun}; leave out --limit and --offset.")
+    if args.command == "records":
+        headers, width, records = store.record_export(args.import_id, flagged=args.flagged, issues=args.issue,
+                                                      columns=args.columns, rules=args.rules)
+        write(table_chunks(record_columns(headers, width), record_rows(records, width), args.spreadsheet))
+        return
     if args.command == "diff":
-        changes = store.diff_changes(args.before, args.after, kinds=args.kind)
+        changes = store.diff_changes(args.before, args.after, kinds=args.kind, ignore=args.ignore)
     else:
         selected = store.select_versions(args.dataset, since=args.since, until=args.until)
-        changes = store.diff_changes(selected["before_id"], selected["after_id"], kinds=args.kind)
+        changes = store.diff_changes(selected["before_id"], selected["after_id"], kinds=args.kind,
+                                     ignore=args.ignore)
         if selected["skipped_flagged"]:
             versions = ", ".join(str(item["version"]) for item in selected["skipped_flagged"])
             print(f"Warning: comparing versions {selected['before_version']} and {selected['after_version']}; "
                   f"skipped flagged versions {versions}.", file=sys.stderr)
-    chunks = csv_chunks(changes, spreadsheet=args.spreadsheet)
+    write(csv_chunks(changes, spreadsheet=args.spreadsheet))
+
+
+def write(chunks):
+    """Write CSV text chunks to stdout as UTF-8 bytes."""
     # Write UTF-8 bytes, so the console's encoding can neither reject a value nor rewrite the CRLF line endings.
     output = getattr(sys.stdout, "buffer", None)
     if output is None:
@@ -116,28 +143,30 @@ def main(argv=None):
             with args.file.open("rb") as source:
                 content = source.read(MAX_BYTES + 1)
             result = store.import_csv(args.dataset, args.key, content, args.file.name, args.column_types,
-                                      args.required, args.allowed, args.patterns, delimiter=args.delimiter)
+                                      args.required, args.allowed, args.patterns, args.minimum, args.maximum,
+                                      delimiter=args.delimiter)
             code = 1 if result["rejected_count"] else 0
         elif args.command == "datasets":
             result = store.datasets(args.limit, args.offset)
         elif args.command == "imports":
             result = store.imports(args.dataset, args.limit, args.offset)
         elif args.command == "summary":
-            result = store.summary(args.dataset, args.limit, args.offset)
+            result = store.summary(args.dataset, args.limit, args.offset, ignore=args.ignore)
         elif args.command == "show":
             result = store.get_import(args.import_id)
         elif args.command == "records":
-            result = store.records(args.import_id, flagged=args.flagged, issues=args.issue, limit=args.limit,
-                                   offset=args.offset)
+            result = store.records(args.import_id, flagged=args.flagged, issues=args.issue, columns=args.columns,
+                                   rules=args.rules, limit=args.limit, offset=args.offset)
         elif args.command == "trace":
             result = store.trace(args.dataset, args.key, args.limit, args.offset)
         elif args.command == "history":
-            result = store.history(args.dataset, args.key, args.limit, args.offset)
+            result = store.history(args.dataset, args.key, args.limit, args.offset, ignore=args.ignore)
         elif args.command == "changes":
             result = store.latest_changes(args.dataset, args.limit, args.offset, kinds=args.kind, since=args.since,
-                                          until=args.until)
+                                          until=args.until, ignore=args.ignore)
         else:
-            result = store.diff(args.before, args.after, args.limit, args.offset, kinds=args.kind)
+            result = store.diff(args.before, args.after, args.limit, args.offset, kinds=args.kind,
+                                ignore=args.ignore)
         print(json.dumps(result, indent=2, ensure_ascii=False))
         return code
     except (InvalidInput, NotFound, Conflict, OSError, sqlite3.Error) as error:

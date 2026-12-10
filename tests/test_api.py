@@ -41,6 +41,20 @@ class ApiTests(unittest.TestCase):
         self.assertIn("attachment", source.headers["content-disposition"])
         self.assertEqual(self.client.get(response.headers["location"]).json()["id"], identifier)
 
+    def test_exact_upload_retry_does_not_parse_the_file_again(self):
+        content = b"id,name\nA,Ada\n"
+        first = self.upload(content, source_name="before.csv")
+        self.assertEqual(first.status_code, 201, first.text)
+        with patch("datatrail.store.parse_csv", side_effect=AssertionError("parsed")):
+            replay = self.upload(content, source_name="after.csv")
+        self.assertEqual(replay.status_code, 200, replay.text)
+        body = replay.json()
+        self.assertTrue(body["replayed"])
+        self.assertEqual((body["id"], body["source_name"]), (first.json()["id"], "before.csv"))
+        changed = self.upload(b"id,name\nA,Ann\n")
+        self.assertEqual(changed.status_code, 201, changed.text)
+        self.assertFalse(changed.json()["replayed"])
+
     def test_upload_delimiter_parameter_reads_tab_separated_files(self):
         content = b"id\tname\nA\tAda, Countess\n"
         response = self.upload(content, delimiter="tab")
@@ -49,7 +63,8 @@ class ApiTests(unittest.TestCase):
         records = self.client.get(f"/imports/{response.json()['id']}/records").json()
         self.assertEqual(records[0]["data"], {"id": "A", "name": "Ada, Countess"})
         self.assertEqual(self.upload(content, delimiter="tab").status_code, 200)
-        self.assertEqual(self.upload(content, delimiter="pipe").status_code, 400)
+        # The same bytes with another delimiter are caught as a conflicting retry before parsing.
+        self.assertEqual(self.upload(content, delimiter="pipe").status_code, 409)
         conflict = self.upload(b"id\nA,1\n", dataset="plain")
         self.assertEqual(self.upload(b"id\nA,1\n", dataset="plain", delimiter="semicolon").status_code, 409)
         self.assertEqual(conflict.json()["delimiter"], "comma")
@@ -158,6 +173,30 @@ class ApiTests(unittest.TestCase):
         for params in ({}, {"key": ""}, {"key": "A", "limit": 0}, {"key": "A", "offset": -1}):
             self.assertEqual(self.client.get("/datasets/suppliers/history", params=params).status_code, 422, params)
 
+    def test_comparisons_accept_repeated_ignore_parameters(self):
+        before = self.upload(b"id,name,synced\nA,Ada,1\nB,Bob,1\n").json()
+        after = self.upload(b"id,name,synced\nA,Ada,2\nB,Bill,2\n").json()
+        ignore = {"ignore": ["synced", "synced"]}
+        diff = self.client.get("/diff", params={"before": before["id"], "after": after["id"], **ignore}).json()
+        self.assertEqual((diff["ignored"], diff["counts"]["changed"], diff["counts"]["unchanged"]), (["synced"], 1, 1))
+        changes = self.client.get("/datasets/suppliers/changes", params={"format": "csv", **ignore})
+        self.assertEqual(changes.text, "key,kind,field,before,after,before_record,after_record\r\n"
+                                       "B,changed,name,Bob,Bill,2,2\r\n")
+        history = self.client.get("/datasets/suppliers/history", params={"key": "A", **ignore}).json()
+        self.assertEqual([event["version"] for event in history["events"]], [1])
+        summary = self.client.get("/datasets/suppliers/summary", params=ignore).json()
+        self.assertEqual(summary["versions"][0]["changes"]["changed"], 1)
+        for path, params in (("/datasets/suppliers/summary", {"ignore": "id"}),
+                             ("/datasets/suppliers/changes", {"ignore": "missing"}),
+                             ("/datasets/suppliers/history", {"key": "A", "ignore": " "})):
+            with self.subTest(path=path, params=params):
+                self.assertEqual(self.client.get(path, params=params).status_code, 400)
+        self.assertEqual(self.client.get("/datasets/missing/summary", params={"ignore": "name"}).status_code, 404)
+        operations = self.client.get("/openapi.json").json()["paths"]
+        for path in ("/diff", "/datasets/{dataset}/changes", "/datasets/{dataset}/history",
+                     "/datasets/{dataset}/summary"):
+            self.assertIn("ignore", {item["name"] for item in operations[path]["get"]["parameters"]})
+
     def test_diff_and_changes_download_as_csv(self):
         before = self.upload(b"id,name\nA,Ada\nB,Bob\n").json()
         self.upload(b"id,name\nA,Ada\nA,Other\n")
@@ -257,6 +296,26 @@ class ApiTests(unittest.TestCase):
         parameters = self.client.get("/openapi.json").json()["paths"]["/datasets/{dataset}/imports"]["post"]
         self.assertTrue({"required", "allow", "pattern"} <= {item["name"] for item in parameters["parameters"]})
 
+    def test_upload_range_parameters_flag_values_outside_the_bounds(self):
+        content = b"id,qty,due\nA,5,2026-01-15\nB,0,2026-01-15\nC,12,2025-12-31\nD,,\n"
+        params = {"type": ["qty:integer", "due:date"], "min": ["qty:1", "due:2026-01-01"], "max": "qty:10"}
+        response = self.upload(content, dataset="orders", **params)
+        self.assertEqual(response.status_code, 201, response.text)
+        result = response.json()
+        self.assertEqual((result["rules"]["minimum"], result["rules"]["maximum"]),
+                         ({"due": "2026-01-01", "qty": "1"}, {"qty": "10"}))
+        rows = self.client.get(f"/imports/{result['id']}/records", params={"flagged": True}).json()
+        self.assertEqual([row["failed_rules"] for row in rows], [{"qty": ["min"]}, {"due": ["min"], "qty": ["max"]}])
+        self.assertEqual(self.upload(b"id,qty,due\nA,10,\n", dataset="orders").json()["rejected_count"], 0)
+        self.assertEqual(self.upload(content, dataset="orders", **{**params, "max": "qty:+010"}).status_code, 200)
+        self.assertEqual(self.upload(content, dataset="orders", **{**params, "max": "qty:11"}).status_code, 409)
+        for extra in ({"min": "qty:1"}, {"type": "qty:integer", "min": "qty:x"},
+                      {"type": "qty:integer", "min": "qty:9", "max": "qty:1"}):
+            with self.subTest(params=extra):
+                self.assertEqual(self.upload(content, dataset="fresh", **extra).status_code, 400)
+        parameters = self.client.get("/openapi.json").json()["paths"]["/datasets/{dataset}/imports"]["post"]
+        self.assertTrue({"min", "max"} <= {item["name"] for item in parameters["parameters"]})
+
     def test_records_filter_by_repeated_issue_parameters(self):
         dirty = self.upload(b"id,name\nA,Ada\nB,Bob\nB,Bill\n,Missing\nC\n").json()
         path = f"/imports/{dirty['id']}/records"
@@ -267,6 +326,58 @@ class ApiTests(unittest.TestCase):
         self.assertEqual([row["issues"] for row in both], [["column_count"]])
         self.assertEqual(self.client.get(path, params={"issue": "unknown"}).status_code, 422)
         self.assertEqual(self.client.get("/imports/999/records", params={"issue": "missing_key"}).status_code, 404)
+
+    def test_records_download_as_csv(self):
+        dirty = self.upload(b"id,note\nA,ok\nB,=1+1\nB,-5\n,x\nC\n").json()
+        path = f"/imports/{dirty['id']}/records"
+        response = self.client.get(path, params={"format": "csv", "issue": "duplicate_key"})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.headers["content-type"], "text/csv; charset=utf-8")
+        self.assertEqual(response.headers["content-disposition"],
+                         f'attachment; filename="import-{dirty["id"]}-records.csv"')
+        self.assertEqual(response.text, "record,line,issues,failed_rules,id,note\r\n"
+                                        "2,3,duplicate_key,,B,=1+1\r\n3,4,duplicate_key,,B,-5\r\n")
+        sheet = self.client.get(path, params={"format": "csv", "flagged": "true", "spreadsheet": "true"})
+        self.assertEqual(sheet.content.decode(), "\ufeffrecord,line,issues,failed_rules,id,note\r\n"
+                                                 "2,3,duplicate_key,,B,'=1+1\r\n3,4,duplicate_key,,B,-5\r\n"
+                                                 "4,5,missing_key,,,x\r\n5,6,column_count,,C,\r\n")
+        everything = self.client.get(path, params={"format": "csv"}).text.splitlines()
+        self.assertEqual((len(everything), everything[1]), (6, "1,2,,,A,ok"))
+        for params, status in (({"format": "csv", "limit": 5}, 422), ({"spreadsheet": "true"}, 422),
+                               ({"format": "csv", "issue": "unknown"}, 422)):
+            rejected = self.client.get(path, params=params)
+            self.assertEqual(rejected.status_code, status, params)
+            self.assertNotIn("text/csv", rejected.headers["content-type"])
+        self.assertIn("every record", self.client.get(path, params={"format": "csv", "offset": 0}).json()["detail"])
+        missing = self.client.get("/imports/999/records", params={"format": "csv"})
+        self.assertEqual((missing.status_code, missing.headers["content-type"]), (404, "application/json"))
+        operation = self.client.get("/openapi.json").json()["paths"]["/imports/{identifier}/records"]["get"]
+        self.assertIn("text/csv", operation["responses"]["200"]["content"])
+        self.assertTrue({"format", "spreadsheet"} <= {item["name"] for item in operation["parameters"]})
+
+    def test_records_filter_by_repeated_column_and_rule_parameters(self):
+        result = self.upload(b"id,qty,region\nA,1,east\nB,two,east\nC,3,north\nD,x,south\n", type="qty:integer",
+                             allow=["region:east", "region:west"]).json()
+        path = f"/imports/{result['id']}/records"
+        for params, expected in (({"column": "qty"}, [2, 4]), ({"rule": "allowed"}, [3, 4]),
+                                 ({"column": ["qty", "region"], "rule": "type"}, [2, 4]),
+                                 ({"column": "qty", "rule": "allowed"}, []),
+                                 ({"column": " region ", "limit": 1, "offset": 1}, [4])):
+            response = self.client.get(path, params=params)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual([row["number"] for row in response.json()], expected, params)
+        export = self.client.get(path, params={"column": "region", "rule": "allowed", "format": "csv"})
+        self.assertEqual(export.text.splitlines()[1:], ['3,4,invalid_value,"{""region"":[""allowed""]}",C,3,north',
+                                                        '4,5,invalid_value,"{""qty"":[""type""],""region"":'
+                                                        '[""allowed""]}",D,x,south'])
+        for params, status in (({"column": "regoin"}, 400), ({"column": ""}, 400), ({"rule": "range"}, 422),
+                               ({"column": "regoin", "format": "csv"}, 400)):
+            response = self.client.get(path, params=params)
+            self.assertEqual(response.status_code, status, params)
+            self.assertNotIn("text/csv", response.headers["content-type"])
+        self.assertEqual(self.client.get("/imports/999/records", params={"column": "qty"}).status_code, 404)
+        operation = self.client.get("/openapi.json").json()["paths"]["/imports/{identifier}/records"]["get"]
+        self.assertTrue({"column", "rule"} <= {item["name"] for item in operation["parameters"]})
 
     def test_bad_encoding_csv_and_dataset_names_are_rejected_without_imports(self):
         for content in (b"name\nAda", b"id,name\nA,\xff", b'id,name\nA,"unfinished'):

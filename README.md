@@ -6,12 +6,14 @@ Datatrail is a small backend for investigating what changed between CSV
 exports of the same dataset. Each import is saved as a versioned snapshot with
 its exact original bytes and a row-level quality report. Rows with duplicate,
 missing or malformed keys, wrong column counts, empty required cells or values
-that fail declared column types, allowed values or patterns are kept and
+that fail declared column types, allowed values, patterns or ranges are kept and
 labelled instead of being dropped, and snapshots with flagged rows are never
 used for comparisons. Clean snapshots can be compared field by field, and any
 key can be traced back through every version to its source file and line, or
 read as a history of when its values changed. A dataset summary shows, version
 by version, how many rows were flagged and why, and how many keys changed.
+Columns that change on every export, such as sync timestamps, can be left out
+of any comparison so they do not drown out real changes.
 It runs as a command-line tool (standard library only) or a FastAPI service,
 both backed by one SQLite file.
 
@@ -29,10 +31,10 @@ The demo imports the fictional files in `examples/` into a temporary database
 and prints the results as JSON. Two supplier exports differ by one moved, one
 removed and one added supplier. A third, messy export is flagged and left out
 of the comparison. An invoice file has an amount and a due date that fail
-their column types, and a contacts file has a missing email, a malformed
-supplier ID and an unexpected region. A parts file separated by semicolons,
-as many European spreadsheet exports are, keeps the commas in its prices and
-descriptions.
+their column types and a negative amount below its minimum, and a contacts file
+has a missing email, a malformed supplier ID and an unexpected region. A parts
+file separated by semicolons, as many European spreadsheet exports are, keeps
+the commas in its prices and descriptions.
 
 ## Usage
 
@@ -48,6 +50,7 @@ python3 -m datatrail diff 1 2
 python3 -m datatrail changes suppliers
 python3 -m datatrail changes suppliers --since 1
 python3 -m datatrail changes suppliers --until 2
+python3 -m datatrail changes suppliers --ignore city
 python3 -m datatrail changes suppliers --format csv > changes.csv
 python3 -m datatrail changes suppliers --format csv --spreadsheet > changes-for-excel.csv
 python3 -m datatrail trace suppliers S002
@@ -55,14 +58,16 @@ python3 -m datatrail history suppliers S002
 python3 -m datatrail import suppliers examples/suppliers-messy.csv --key supplier_id
 python3 -m datatrail records 3 --flagged
 python3 -m datatrail records 3 --issue duplicate_key
+python3 -m datatrail records 3 --flagged --format csv > flagged.csv
 python3 -m datatrail summary suppliers
 python3 -m datatrail import invoices examples/invoices.csv --key invoice_id \
-  --type amount:decimal --type due_date:date
+  --type amount:decimal --type due_date:date --min amount:0
 python3 -m datatrail records 4 --issue invalid_value
 python3 -m datatrail import contacts examples/contacts.csv --key contact_id \
   --required email --allow region:east --allow region:west \
   --pattern 'supplier_id:S[0-9]{3}'
 python3 -m datatrail records 5 --flagged
+python3 -m datatrail records 5 --column region
 python3 -m datatrail import parts examples/parts-eu.csv --key sku --delimiter semicolon
 ```
 
@@ -101,12 +106,15 @@ Interactive docs are at `http://127.0.0.1:8000/docs`. The API reads the same
 | POST | `/datasets/{name}/imports?key=column&delimiter=semicolon` | Upload a file separated by semicolons, tabs or pipes |
 | POST | `/datasets/{name}/imports?key=column&type=amount:decimal` | Upload with column type checks |
 | POST | `/datasets/{name}/imports?key=column&required=email&allow=region:east` | Upload with value rules |
+| POST | `/datasets/{name}/imports?key=column&type=amount:decimal&min=amount:0` | Upload with a typed range |
 | GET | `/datasets` | List datasets |
 | GET | `/datasets/{name}/imports` | List snapshots, newest first |
 | GET | `/datasets/{name}/summary` | Quality and change counts for each version, newest first |
 | GET | `/imports/{id}` | Import metadata and quality counts |
 | GET | `/imports/{id}/records?flagged=true` | Inspect flagged rows |
 | GET | `/imports/{id}/records?issue=invalid_value` | Inspect rows with one kind of issue |
+| GET | `/imports/{id}/records?column=email&rule=required` | Inspect rows that broke a rule, or a rule in one column |
+| GET | `/imports/{id}/records?flagged=true&format=csv` | Download every flagged row with its issues and original cells as CSV |
 | GET | `/imports/{id}/source` | Download the exact original bytes |
 | GET | `/datasets/{name}/trace?key=value` | Trace one normalized key |
 | GET | `/datasets/{name}/history?key=value` | Show when one key was added, changed or removed |
@@ -114,19 +122,21 @@ Interactive docs are at `http://127.0.0.1:8000/docs`. The API reads the same
 | GET | `/datasets/{name}/changes?kind=added` | Compare the two newest clean snapshots |
 | GET | `/datasets/{name}/changes?since=1` | Compare a baseline version with the newest clean snapshot |
 | GET | `/datasets/{name}/changes?until=2` | Compare an end version with the newest clean snapshot before it |
+| GET | `/datasets/{name}/changes?ignore=synced_at` | Compare without a column; also on `/diff`, `history` and `summary` |
 | GET | `/diff?before=1&after=2&format=csv` | Download every change between two clean snapshots as CSV |
 | GET | `/datasets/{name}/changes?format=csv` | Download every change between chosen versions as CSV |
 | GET | `/datasets/{name}/changes?format=csv&spreadsheet=true` | Download the same CSV prepared for a spreadsheet |
 | GET | `/health/live` | Check that the API is responding |
 | GET | `/health/ready` | Check that the import table is readable |
 
-Uploads return `201`, or `200` for an exact retry, with a `Location` header for
-the import. An import with flagged rows is still saved; check `rejected_count`
-and `issue_counts` in the response. Lists and diffs accept `limit` and `offset`.
+Uploads return `201`, or `200` for an exact retry of bytes already stored for
+that dataset, with a `Location` header for the import. The retry is not parsed
+again. An import with flagged rows is still saved; check `rejected_count` and
+`issue_counts` in the response. Lists and diffs accept `limit` and `offset`.
 
 | Status | Meaning |
 | --- | --- |
-| `400` | Invalid CSV, column types or value rules |
+| `400` | Invalid CSV, column types, value rules or ranges, an unknown or key column in `ignore`, or a record filter naming a column the import does not have |
 | `404` | Missing dataset, import or version |
 | `409` | Changed key column, column types or value rules, or a comparison involving flagged snapshots |
 | `413` | Upload larger than 5 MiB, checked while streaming even without a reliable Content-Length |
@@ -180,8 +190,12 @@ local one.
 - Blank lines are skipped. A header-only file is a valid empty snapshot.
 - Importing identical bytes into the same dataset again returns the original
   import with `replayed: true`, keeping its first source name and timestamp.
-  Any other change, even whitespace, creates a new version. Versions follow
-  import order, not dates inside the files.
+  That is decided from the saved hash before the file is parsed again, so a
+  retry does not re-check every cell and does not wait for an import that is
+  already writing. It still has to name the same key column, column types and
+  value rules; a different set is a conflict. Any other change to the bytes,
+  even whitespace, creates a new version. Versions follow import order, not
+  dates inside the files.
 
 ### Delimiters
 
@@ -242,6 +256,8 @@ repeatable on `import` and in the upload query string:
 | `--required COLUMN` | `required=COLUMN` | The cell is empty (`missing_value`) |
 | `--allow COLUMN:VALUE` | `allow=COLUMN:VALUE` | The cell is not one of the column's allowed values (`invalid_value`) |
 | `--pattern COLUMN:PATTERN` | `pattern=COLUMN:PATTERN` | The cell does not fully match the regular expression (`invalid_value`) |
+| `--min COLUMN:VALUE` | `min=COLUMN:VALUE` | The typed cell is less than `VALUE` (`invalid_value`) |
+| `--max COLUMN:VALUE` | `max=COLUMN:VALUE` | The typed cell is greater than `VALUE` (`invalid_value`) |
 
 - Each `--allow` adds one accepted value, so values may contain commas.
   Everything after the first colon is the value or pattern, so those may
@@ -250,20 +266,38 @@ repeatable on `import` and in the upload query string:
 - Columns, values and patterns are trimmed, since cells are trimmed before they
   are checked. Matching is exact and case-sensitive; use `(?i)` in a pattern to
   ignore case. Patterns use Python's `re` syntax and must match the whole value,
-  so `S[0-9]{3}` accepts `S001` but not `S0011`. An invalid pattern is a `400`.
-- Like types, allowed values and patterns only check nonempty cells. Add
+  so `S[0-9]{3}` accepts `S001` but not `S0011`. An invalid pattern is a `400`,
+  as is one that nests repetition, such as `(a+)+` or `(a|aa)+`. That shape
+  makes Python try every way to split a value and can hold up the import.
+  Repeating a single piece is fine, including an optional tail such as
+  `[0-9]+(\.[0-9]+)?`, and so is a small bounded nest such as
+  `(\d{1,3}\.){3}\d{1,3}`. A backreference is rejected too.
+- `--min` and `--max` set inclusive bounds on a column with an `integer`,
+  `decimal` or `date` type, declared on the same import or saved with the
+  dataset. Numbers compare by value, so `9.50` is below `10`, and dates compare
+  as calendar dates. A bound must be a valid value of the column's type (an
+  integer column takes `--min qty:1`, not `--min qty:1.5`), each column has at
+  most one of each, and a minimum cannot be above its maximum. Bounds are saved
+  in one spelling, so `0`, `+0` and `0.00` are the same rule and are shown as
+  `0`.
+- A value that fails its column type is reported as `type` only; ranges are
+  checked for values the type accepts.
+- Like types, allowed values, patterns and ranges only check nonempty cells. Add
   `--required` to also reject empty ones. The key column is always required, so
   naming it in `--required` is an error.
 - Rules combine with each other and with types. `records` lists each flagged
   row's failing columns in `invalid_columns` and the rules each one broke in
-  `failed_rules`, for example `{"qty": ["type"], "region": ["allowed"]}`.
+  `failed_rules`, for example `{"qty": ["type"], "region": ["allowed"],
+  "amount": ["min"]}`.
 
 Value rules are saved with the dataset on its first import and work like column
 types: later imports can leave them all out, or repeat the same set in any
 order. Changing, adding or dropping a rule is a conflict. `datasets`, `show` and
-import responses include `rules`. Databases created before value rules existed
+import responses include `rules`, with `minimum` and `maximum` mapping each
+bounded column to its bound. Databases created before value rules existed
 are upgraded in place on startup: their datasets have no rules, and rows that
-failed a column type list `{"COLUMN": ["type"]}` in `failed_rules`.
+failed a column type list `{"COLUMN": ["type"]}` in `failed_rules`. Datasets
+saved before ranges existed have no bounds.
 
 ## Investigating changes
 
@@ -294,7 +328,21 @@ failed a column type list `{"COLUMN": ["type"]}` in `failed_rules`.
   Rows that break a type or value rule list the failing columns and rules in
   `invalid_columns` and `failed_rules`.
   `--flagged` lists only flagged rows, and `--issue CODE` (repeatable) only rows
-  with any of those codes.
+  with any of those codes. `--format csv` writes every listed row as CSV; see
+  [Flagged record exports](#flagged-record-exports).
+  `--column COLUMN` and `--rule RULE` (both repeatable; `column=` and `rule=` in
+  the API) narrow the list to rows that broke a type or value rule.
+  `--column region` lists rows that broke any rule in `region`,
+  `--rule required` rows with an empty required cell in any column, and both
+  together rows that broke one of the rules in one of the columns, so
+  `--column qty --rule allowed` skips a row whose `qty` only failed its type.
+  Rules are `type`, `required`, `allowed` and `pattern`, the names
+  `failed_rules` uses. A column that is not in the import's header is an error
+  rather than an empty list, since it is almost always a typo. This is the
+  drill-down for the summary's `invalid_columns`: when it shows
+  `{"email": 2}`, `records ID --column email` lists those two rows. Duplicate
+  keys, missing keys and wrong column counts break no value rule, so these
+  filters leave them out; use `--issue` for those.
 - `trace DATASET KEY` finds an exact normalized key in every version, newest
   first, including flagged duplicates.
 - `history DATASET KEY` turns the same exact key into a timeline of the clean
@@ -327,6 +375,28 @@ failed a column type list `{"COLUMN": ["type"]}` in `failed_rules`.
 
 Lists accept `--limit` (1–1,000, default 100) and `--offset`. Filters apply
 before pagination, and an empty page means there are no more results.
+
+### Ignoring columns
+
+Some exports rewrite a column on every run: a `synced_at` timestamp, an export
+batch number, an ETag. Every key then shows up as changed, and the real changes
+are lost among them. `--ignore COLUMN` (repeatable; `ignore=` in the API) on
+`diff`, `changes`, `history` and `summary` compares as if neither snapshot had
+that column:
+
+- A key whose only differences are in ignored columns counts as `unchanged`,
+  and `history` has no event for a version where only they changed.
+- Ignored columns are left out of `fields`, CSV export rows, `schema` (so
+  adding or dropping one is not a schema change) and `history`'s `latest`
+  record. Added and removed keys list their other fields.
+- Results include `ignored`, the trimmed, sorted and deduplicated columns, so
+  a saved result says what it left out.
+- Each column must appear in at least one version of the dataset, so a typo is
+  an error (`400`, exit 2) rather than silently ignoring nothing. The key column
+  cannot be ignored.
+- Ignoring is per request and changes no stored data. Imports, quality checks,
+  `trace`, `records` and `issue_counts` still see every column, so ignoring a
+  column never unflags a row that broke a rule in it.
 
 ## CSV exports
 
@@ -385,25 +455,53 @@ matches a plain CSV export. `--spreadsheet` without `--format csv` is an error
 that reads the file programmatically. An escaped value cannot be told apart
 from an imported value that already started with an apostrophe.
 
+### Flagged record exports
+
+`records ID --format csv` (`format=csv` on `/imports/{id}/records`) writes every
+row that `records` would list, with the same `--flagged` and `--issue` filters
+(`flagged=` and `issue=` in the API), as one CSV file. It is meant for
+sending a broken export back to whoever produced it: each row says what is
+wrong and shows the cells exactly as they were in the file.
+
+| Column | Value |
+| --- | --- |
+| `record`, `line` | The record number and the line it starts on in the source file |
+| `issues` | Issue codes separated by spaces, for example `duplicate_key invalid_value` |
+| `failed_rules` | The columns that broke a type or value rule and the rules each broke, as compact JSON such as `{"email":["required"]}`; empty when none did |
+| The import's columns | The original, untrimmed cells, under the file's own header |
+
+A row with more cells than the header (`column_count`) keeps its extra cells in
+trailing columns with blank names, and a row with fewer is padded with empty
+cells, so every row has the same width. Rows follow source order. Header row,
+encoding, line endings and the ban on `--limit` and `--offset` are as for change
+exports. `--spreadsheet` escapes formula-like original cells and column names
+the same way, which matters most here: these are exactly the rows nobody has
+checked yet. Rows are read from SQLite 1,000 at a time while the file is
+written. API downloads are named `import-3-records.csv`. If the file has its own `record`, `line`, `issues` or
+`failed_rules` column, both appear under that name; use column positions.
+
 ## Design
 
 | Module | Responsibility |
 | --- | --- |
 | `datatrail/ingest.py` | Parse CSV bytes and assign issue codes, before any write |
-| `datatrail/rules.py` | Column types and value rules, and the cells each one accepts |
+| `datatrail/rules.py` | Column types, value rules and ranges, and the cells each one accepts |
+| `datatrail/patterns.py` | Rejecting value-rule patterns whose repetition can stall an import |
 | `datatrail/store.py` | SQLite schema setup, imports and queries |
 | `datatrail/versions.py` | Choosing the clean snapshots that `changes` compares by version |
 | `datatrail/summary.py` | Per-version quality and key change counts, computed in SQLite |
-| `datatrail/compare.py` | Key-by-key comparison of two snapshots' records, read in key order |
-| `datatrail/export.py` | CSV rows for a comparison, written in bounded chunks, optionally escaped for spreadsheets |
+| `datatrail/compare.py` | Key-by-key comparison of two snapshots' records, read in key order, minus ignored columns |
+| `datatrail/export.py` | CSV rows for a comparison or flagged records, written in bounded chunks, optionally escaped for spreadsheets |
 | `datatrail/__main__.py` | Command-line interface |
 | `datatrail/api.py` | FastAPI app and HTTP error mapping |
 
-Imports are parsed and classified first. The dataset, the import, the original
-file and all records are then written in one SQLite transaction, so a failure
-leaves nothing behind. `BEGIN IMMEDIATE` and uniqueness constraints stop
-concurrent retries from creating duplicate versions. Identity comes only from
-the key column; similar keys are never merged.
+A file that is not already stored is parsed and classified first. The dataset,
+the import, the original file and all records are then written in one SQLite
+transaction, so a failure leaves nothing behind. An exact retry is answered
+from the saved hash before that parse, and it does not take the write lock.
+`BEGIN IMMEDIATE` and uniqueness constraints stop two new imports of the same
+bytes from creating duplicate versions. Identity comes only from the key
+column; similar keys are never merged.
 
 There are no edit or delete operations. Hashes identify imported bytes but do
 not authenticate their source, and anyone with direct access to the database
@@ -419,18 +517,21 @@ python3 -m venv .venv
 ```
 
 Tests use temporary databases and synthetic fixtures. They cover parsing edge
-cases, duplicate handling, value rules, source preservation, atomic rollback,
+cases, duplicate handling, value rules and ranges, source preservation, atomic rollback,
 concurrent retries and version allocation, schema upgrades, key history,
 dataset summaries (including randomized checks that their change counts match
-`diff`), batched comparisons (randomized checks against a whole-snapshot
-comparison, key order for non-ASCII keys, flat memory and no lock held between
-batches), pagination, CLI and API error paths, formula escaping, and the demo.
+`diff`, with and without ignored columns), batched comparisons (randomized
+checks against a whole-snapshot comparison, key order for non-ASCII keys, flat
+memory and no lock held between batches), pagination, CLI and API error paths,
+formula escaping, flagged record exports, record filters by column and rule
+(checked against a reference for every combination), and the demo.
 
 With Docker and Compose available, `python3 scripts/docker_smoke.py` builds the
 image and runs the API in its own Compose project, volume and random localhost
-port. It checks uploads, retries, quality, type and value rule checks, diffs,
-version lookups, key history, dataset summaries, plain and spreadsheet CSV
-exports, a 30,000-record CSV export, source downloads, CLI and API sharing one
+port. It checks uploads, retries, quality, type, value rule and range checks,
+record filters by column and rule, diffs, version lookups, ignored columns, key
+history, dataset summaries, plain and spreadsheet CSV exports, a 30,000-record
+CSV export, a flagged record export, source downloads, CLI and API sharing one
 database, and persistence across container recreation, then removes everything
 it created.
 
@@ -455,13 +556,18 @@ check.
   as one key removed and another added.
 - `history` only sees clean versions, so a value that changed and changed back
   inside flagged imports leaves no event; check `skipped_flagged`.
-- Column types cover integers, decimals and ISO dates only; there are no
-  numeric or date ranges, cross-column checks or locale-specific number formats.
+- Column types cover integers, decimals and ISO dates only. Ranges are fixed
+  bounds; there are no relative dates such as "not in the future",
+  cross-column checks (a due date after an issue date) or locale-specific
+  number formats.
   A dataset's key column, types and value rules cannot change; use a new dataset
   name.
-- Patterns run with Python's `re`, which has no time limit. A pattern with
-  nested repetition, such as `(a+)+$`, can take very long on some values and
-  holds up that import. Only use patterns you trust.
+- Patterns run with Python's `re`. New patterns that nest repetition are
+  rejected, as described under value rules. There is still no time limit on a
+  pattern that was accepted, including one saved before that check, so a
+  dataset that already has one keeps running it on each new file. An exact
+  retry of bytes already stored does not run it again. Rules cannot be edited,
+  so the way off such a pattern is a new dataset.
 - Versions reflect import order, not dates inside the files.
 - `summary` recomputes every count on each request. Change counts run in SQLite
   without loading snapshots into Python, at roughly 15 ms per version for
@@ -469,3 +575,8 @@ check.
   when the column order changes. A full page of 100 large versions can therefore
   take from several seconds to most of a minute; use a smaller `--limit`. It
   counts changes but does not list them; use `changes --until VERSION` for that.
+  With `--ignore`, a version where every record differs only in an ignored
+  column takes about 0.13 s, since each record is then compared field by field.
+- Ignored columns are chosen per request and cannot be saved with a dataset.
+  They are matched by exact name, so a column renamed between exports has to be
+  listed under both names.
