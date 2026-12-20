@@ -99,7 +99,8 @@ def version_summaries(connection, dataset_id: int, limit: int, offset: int, igno
 def dataset_summary(connection, dataset: str, limit: int, offset: int, ignored=()) -> dict:
     """A dataset's settings and version counts, with one page of `version_summaries`, or NotFound."""
     row = connection.execute(
-        """SELECT d.id, d.key_column, d.column_types_json, d.rules_json, COUNT(i.id) AS import_count,
+        """SELECT d.id, d.key_column, d.column_types_json, d.rules_json, d.ignored_columns_json,
+           COUNT(i.id) AS import_count,
            COUNT(CASE WHEN i.rejected_count = 0 THEN 1 END) AS clean_versions, MAX(i.version) AS latest_version,
            MAX(CASE WHEN i.rejected_count = 0 THEN i.version END) AS latest_clean_version
            FROM datasets d LEFT JOIN imports i ON i.dataset_id = d.id WHERE d.name = ? GROUP BY d.id""", (dataset,)
@@ -107,6 +108,7 @@ def dataset_summary(connection, dataset: str, limit: int, offset: int, ignored=(
     if row is None:
         raise NotFound(f"Dataset '{dataset}' does not exist.")
     return {"dataset": dataset, "key_column": row["key_column"], "ignored": list(ignored),
+            "ignored_columns": json.loads(row["ignored_columns_json"]),
             "column_types": json.loads(row["column_types_json"]), "rules": saved_rules(json.loads(row["rules_json"])),
             "import_count": row["import_count"], "clean_versions": row["clean_versions"],
             "flagged_versions": row["import_count"] - row["clean_versions"], "latest_version": row["latest_version"],

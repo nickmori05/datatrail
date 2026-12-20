@@ -140,7 +140,8 @@ class DatasetSummaryTests(SummaryTestCase):
         self.assertEqual(second["changes"], {"compared_with": 1, "added": 1, "removed": 0, "changed": 0,
                                              "unchanged": 2})
         self.assertEqual(flagged["invalid_columns"], {"email": 2, "region": 1})
-        self.assertEqual(self.store.summary("suppliers")["ignored"], [])
+        self.assertEqual((self.store.summary("suppliers")["ignored"],
+                          self.store.summary("suppliers")["ignored_columns"]), ([], []))
         for ignore in (["id"], ["fax"], "phone"):
             with self.subTest(ignore=ignore), self.assertRaises(InvalidInput):
                 self.store.summary("suppliers", ignore=ignore)

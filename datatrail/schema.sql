@@ -3,7 +3,8 @@ CREATE TABLE IF NOT EXISTS datasets (
     name TEXT NOT NULL UNIQUE,
     key_column TEXT NOT NULL,
     column_types_json TEXT NOT NULL DEFAULT '{}',
-    rules_json TEXT NOT NULL DEFAULT '{}'
+    rules_json TEXT NOT NULL DEFAULT '{}',
+    ignored_columns_json TEXT NOT NULL DEFAULT '[]'
 );
 
 CREATE TABLE IF NOT EXISTS imports (
