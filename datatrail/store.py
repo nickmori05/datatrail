@@ -23,8 +23,8 @@ CHANGE_KINDS = ("added", "removed", "changed")
 DEFAULT_DATABASE = ".local/datatrail.sqlite3"
 # Records read per query when comparing snapshots, which bounds the memory a diff or export needs.
 RECORD_BATCH = 1000
-IMPORT_FIELDS = """i.id, d.name AS dataset, d.key_column, d.column_types_json, d.rules_json, i.version,
-    i.source_name, i.sha256, i.imported_at, i.delimiter, i.headers_json, i.row_count, i.accepted_count,
+IMPORT_FIELDS = """i.id, d.name AS dataset, d.key_column, d.column_types_json, d.rules_json, d.ignored_columns_json,
+    i.version, i.source_name, i.sha256, i.imported_at, i.delimiter, i.headers_json, i.row_count, i.accepted_count,
     i.rejected_count"""
 # Columns added after the first release. Older databases gain them, with their defaults, on startup. The
 # optional statement then fills the new column from existing data, in the same transaction.
@@ -36,7 +36,9 @@ ADDED_COLUMNS = (("datasets", "column_types_json", "TEXT NOT NULL DEFAULT '{}'",
                   """UPDATE records SET failed_rules_json = (SELECT json_group_object(value, json_array('type'))
                      FROM json_each(records.invalid_columns_json)) WHERE invalid_columns_json <> '[]'"""),
                  # Every import before delimiters were configurable was read as comma-separated.
-                 ("imports", "delimiter", "TEXT NOT NULL DEFAULT 'comma'", None))
+                 ("imports", "delimiter", "TEXT NOT NULL DEFAULT 'comma'", None),
+                 # Datasets saved before ignored columns could be stored start with none.
+                 ("datasets", "ignored_columns_json", "TEXT NOT NULL DEFAULT '[]'", None))
 
 
 def default_database() -> Path:
@@ -129,6 +131,7 @@ def import_dict(row) -> dict:
     result["headers"] = json.loads(result.pop("headers_json"))
     result["column_types"] = json.loads(result.pop("column_types_json"))
     result["rules"] = saved_rules(json.loads(result.pop("rules_json")))
+    result["ignored_columns"] = json.loads(result.pop("ignored_columns_json"))
     return result
 
 
@@ -294,9 +297,11 @@ class Store:
         check_page(limit, offset)
         with closing(self.connect()) as connection:
             return [{**dict(row), "column_types": json.loads(row["column_types"]),
-                     "rules": saved_rules(json.loads(row["rules"]))} for row in connection.execute(
+                     "rules": saved_rules(json.loads(row["rules"])),
+                     "ignored_columns": json.loads(row["ignored_columns"])} for row in connection.execute(
                 """SELECT d.name, d.key_column, d.column_types_json AS column_types, d.rules_json AS rules,
-                   COUNT(i.id) AS import_count, MAX(i.version) AS latest_version
+                   d.ignored_columns_json AS ignored_columns, COUNT(i.id) AS import_count,
+                   MAX(i.version) AS latest_version
                    FROM datasets d LEFT JOIN imports i ON i.dataset_id = d.id
                    GROUP BY d.id ORDER BY d.name LIMIT ? OFFSET ?""", (limit, offset)
             )]
@@ -311,14 +316,16 @@ class Store:
                     WHERE d.name = ? ORDER BY i.version DESC LIMIT ? OFFSET ?""", (dataset, limit, offset)
             )]
 
-    def summary(self, dataset: str, limit=100, offset=0, ignore=None) -> dict:
+    def summary(self, dataset: str, limit=100, offset=0, ignore=None, defaults=True) -> dict:
         """A dataset's settings, version counts and a page of per-version quality and change counts, newest first.
 
-        Columns in `ignore` are left out of each version's schema and change counts.
+        Columns in `ignore` are left out of each version's schema and change counts, together with the dataset's
+        saved defaults unless `defaults` is false.
         """
         check_page(limit, offset)
         with closing(self.connect()) as connection:
-            return dataset_summary(connection, dataset, limit, offset, self._ignored(connection, dataset, ignore))
+            return dataset_summary(connection, dataset, limit, offset,
+                                   self._ignored(connection, dataset, ignore, defaults))
 
     def verify(self, dataset: str, limit=100, offset=0) -> dict:
         """Check a page of a dataset's imports, newest first, against their saved source bytes.
@@ -359,22 +366,24 @@ class Store:
         if connection.execute("SELECT id FROM datasets WHERE name = ?", (dataset,)).fetchone() is None:
             raise NotFound(f"Dataset '{dataset}' does not exist.")
 
-    def _ignored(self, connection, dataset: str, ignore) -> list[str]:
+    def _ignored(self, connection, dataset: str, ignore, defaults=True) -> list[str]:
         """Check columns to leave out of a comparison and return them trimmed and sorted.
 
-        Each must appear in some version of the dataset, so a typo is an error rather than a no-op, and the key
-        column cannot be ignored, since it is what records are matched by. Raises NotFound for an unknown dataset.
+        Saved default ignored columns are included unless `defaults` is false. Requested names are merged with
+        those defaults. Each must appear in some version of the dataset, so a typo is an error rather than a
+        no-op, and the key column cannot be ignored, since it is what records are matched by. Raises NotFound
+        for an unknown dataset.
         """
-        row = connection.execute("SELECT id, key_column FROM datasets WHERE name = ?", (dataset,)).fetchone()
+        row = connection.execute(
+            "SELECT id, key_column, ignored_columns_json FROM datasets WHERE name = ?", (dataset,)
+        ).fetchone()
         if row is None:
             raise NotFound(f"Dataset '{dataset}' does not exist.")
-        if not ignore:
+        names = self._ignore_names(ignore)
+        if defaults:
+            names.update(json.loads(row["ignored_columns_json"]))
+        if not names:
             return []
-        if isinstance(ignore, str):
-            raise InvalidInput("Ignored columns must be a list.")
-        names = {name.strip() if isinstance(name, str) else "" for name in ignore}
-        if "" in names:
-            raise InvalidInput("Ignored columns must be nonempty column names.")
         if row["key_column"] in names:
             raise InvalidInput("The key column cannot be ignored; records are matched by it.")
         known = {name for (headers,) in connection.execute(
@@ -382,6 +391,44 @@ class Store:
         for name in sorted(names - known):
             raise InvalidInput(f"Column '{name}' is not in any version of dataset '{dataset}'.")
         return sorted(names)
+
+    def _ignore_names(self, ignore) -> set[str]:
+        """Trim requested ignored column names, or an empty set when none were given."""
+        if not ignore:
+            return set()
+        if isinstance(ignore, str):
+            raise InvalidInput("Ignored columns must be a list.")
+        names = {name.strip() if isinstance(name, str) else "" for name in ignore}
+        if "" in names:
+            raise InvalidInput("Ignored columns must be nonempty column names.")
+        return names
+
+    def ignored_columns(self, dataset: str) -> dict:
+        """A dataset's saved default ignored columns and the settings they sit beside."""
+        with closing(self.connect()) as connection:
+            row = connection.execute(
+                """SELECT name, key_column, column_types_json, rules_json, ignored_columns_json
+                   FROM datasets WHERE name = ?""", (dataset,)
+            ).fetchone()
+            if row is None:
+                raise NotFound(f"Dataset '{dataset}' does not exist.")
+            return {"dataset": row["name"], "key_column": row["key_column"],
+                    "column_types": json.loads(row["column_types_json"]),
+                    "rules": saved_rules(json.loads(row["rules_json"])),
+                    "ignored_columns": json.loads(row["ignored_columns_json"])}
+
+    def set_ignored_columns(self, dataset: str, ignore=None) -> dict:
+        """Replace a dataset's saved default ignored columns and return the updated settings.
+
+        Names are checked the same way as a comparison's `ignore` list: each must appear in some version, and
+        the key column cannot be ignored. An empty list clears the defaults.
+        """
+        with closing(self.connect()) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            names = self._ignored(connection, dataset, ignore, defaults=False)
+            connection.execute("UPDATE datasets SET ignored_columns_json = ? WHERE name = ?",
+                               (json.dumps(names), dataset))
+        return self.ignored_columns(dataset)
 
     def get_import(self, identifier: int) -> dict:
         """One import's details and quality counts."""
@@ -455,18 +502,19 @@ class Store:
                    LIMIT ? OFFSET ?""", (dataset, key, limit, offset)
             )]
 
-    def history(self, dataset: str, key: str, limit=100, offset=0, ignore=None) -> dict:
+    def history(self, dataset: str, key: str, limit=100, offset=0, ignore=None, defaults=True) -> dict:
         """How one exact normalized key's values changed across the dataset's clean versions, newest first.
 
         Flagged imports are not compared but are listed in `skipped_flagged` with the key's rows there, since
-        a value that changed in a flagged import only shows up in the next clean one. Columns in `ignore` are
-        left out, so a version where only they changed has no event.
+        a value that changed in a flagged import only shows up in the next clean one. Columns in `ignore` and,
+        unless `defaults` is false, the dataset's saved defaults are left out, so a version where only they
+        changed has no event.
         """
         check_page(limit, offset)
         if not isinstance(key, str) or not key:
             raise InvalidInput("Key must be a nonempty string.")
         with closing(self.connect()) as connection:
-            ignored = self._ignored(connection, dataset, ignore)
+            ignored = self._ignored(connection, dataset, ignore, defaults)
             snapshots = [dict(row) for row in connection.execute(
                 """SELECT i.id, i.version, i.source_name, i.sha256, i.imported_at, i.rejected_count
                    FROM imports i JOIN datasets d ON d.id = i.dataset_id WHERE d.name = ? ORDER BY i.version""",
@@ -504,23 +552,25 @@ class Store:
             return select_versions(connection, dataset, since, until)
 
     def latest_changes(self, dataset: str, limit=100, offset=0, kinds=None, since=None, until=None,
-                       ignore=None) -> dict:
+                       ignore=None, defaults=True) -> dict:
         """Diff the clean snapshots chosen by `select_versions`, adding their versions and `skipped_flagged`."""
         check_page(limit, offset)
         kinds = change_kinds(kinds)
         selected = self.select_versions(dataset, since, until)
-        result = self.diff(selected["before_id"], selected["after_id"], limit, offset, kinds, ignore)
+        result = self.diff(selected["before_id"], selected["after_id"], limit, offset, kinds, ignore, defaults)
         return {"dataset": dataset, "before_version": selected["before_version"],
                 "after_version": selected["after_version"], "skipped_flagged": selected["skipped_flagged"], **result}
 
-    def diff(self, before_id: int, after_id: int, limit=100, offset=0, kinds=None, ignore=None) -> dict:
+    def diff(self, before_id: int, after_id: int, limit=100, offset=0, kinds=None, ignore=None,
+             defaults=True) -> dict:
         """Compare two clean imports of one dataset by key, with full counts and a page of field-level changes.
 
-        Columns in `ignore` are left out of the counts, the changes and the schema.
+        Columns in `ignore` are left out of the counts, the changes and the schema, together with the dataset's
+        saved defaults unless `defaults` is false. Both imports must belong to that dataset.
         """
         check_page(limit, offset)
         kinds = change_kinds(kinds)
-        before, after, ignored = self._comparable(before_id, after_id, ignore)
+        before, after, ignored = self._comparable(before_id, after_id, ignore, defaults)
         result = compare(self._pairs(before_id, after_id, ignored), kinds, limit, offset)
         headers = [set(item["headers"]) - set(ignored) for item in (before, after)]
         return {"before_id": before_id, "after_id": after_id, "ignored": ignored, "counts": result["counts"],
@@ -528,16 +578,16 @@ class Store:
                 "kinds": kinds, "changes": result["changes"], "total_changes": result["total_changes"],
                 "limit": limit, "offset": offset}
 
-    def diff_changes(self, before_id: int, after_id: int, kinds=None, ignore=None) -> Iterator[dict]:
+    def diff_changes(self, before_id: int, after_id: int, kinds=None, ignore=None, defaults=True) -> Iterator[dict]:
         """Every change of the requested kinds between two clean imports, in key order, without pagination.
 
         Inputs are checked before this returns. Records are read in batches as the result is consumed.
         """
         kinds = change_kinds(kinds)
-        _, _, ignored = self._comparable(before_id, after_id, ignore)
+        _, _, ignored = self._comparable(before_id, after_id, ignore, defaults)
         return iter_changes(self._pairs(before_id, after_id, ignored), kinds)
 
-    def _comparable(self, before_id: int, after_id: int, ignore=None) -> tuple[dict, dict, list[str]]:
+    def _comparable(self, before_id: int, after_id: int, ignore=None, defaults=True) -> tuple[dict, dict, list[str]]:
         """Two clean imports of one dataset and the checked columns to ignore, or a Conflict saying why they
         cannot be compared."""
         with closing(self.connect()) as connection:
@@ -547,7 +597,7 @@ class Store:
                 raise Conflict("Compare imports from the same dataset.")
             if before["rejected_count"] or after["rejected_count"]:
                 raise Conflict("Resolve flagged records and import a clean file before comparing snapshots.")
-            ignored = self._ignored(connection, before["dataset"], ignore)
+            ignored = self._ignored(connection, before["dataset"], ignore, defaults)
         return before, after, ignored
 
     def _pairs(self, before_id: int, after_id: int, ignored=()) -> Iterator[tuple]:

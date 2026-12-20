@@ -252,6 +252,7 @@ class StoredRuleTests(unittest.TestCase):
         store.initialize()
         store.initialize()
         self.assertEqual(store.get_import(1)["rules"], parse_rules())
+        self.assertEqual(store.get_import(1)["ignored_columns"], [])
         self.assertEqual([row["failed_rules"] for row in store.records(1)], [{}, {"qty": ["type"]}])
         self.assertEqual(store.import_csv("orders", "id", content, "again.csv")["replayed"], True)
         self.assertEqual(store.import_csv("orders", "id", b"id,qty\nA,2\n", "new.csv")["rejected_count"], 0)

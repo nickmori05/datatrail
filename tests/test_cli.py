@@ -297,6 +297,36 @@ class CliTests(unittest.TestCase):
             self.assertEqual((code, output), (2, ""))
             self.assertIn(message, errors)
 
+    def test_saved_ignored_columns_are_applied_unless_defaults_are_skipped(self):
+        for fixture in ("suppliers-before.csv", "suppliers-after.csv"):
+            self.import_example(fixture)
+        code, output, errors = self.call("ignored", "suppliers", "--ignore", "city", "--ignore", "status")
+        self.assertEqual(code, 0, errors)
+        self.assertEqual(json.loads(output)["ignored_columns"], ["city", "status"])
+        _, output, _ = self.call("datasets")
+        self.assertEqual(json.loads(output)[0]["ignored_columns"], ["city", "status"])
+        _, output, _ = self.call("changes", "suppliers")
+        result = json.loads(output)
+        self.assertEqual((result["ignored"], result["counts"]["changed"]), (["city", "status"], 0))
+        _, output, _ = self.call("diff", "1", "2", "--ignore", "name")
+        self.assertEqual(json.loads(output)["ignored"], ["city", "name", "status"])
+        _, output, _ = self.call("changes", "suppliers", "--no-defaults")
+        self.assertEqual(json.loads(output)["ignored"], [])
+        _, output, _ = self.call("history", "suppliers", "S002")
+        self.assertEqual(json.loads(output)["ignored"], ["city", "status"])
+        _, output, _ = self.call("summary", "suppliers")
+        summary = json.loads(output)
+        self.assertEqual((summary["ignored"], summary["ignored_columns"]), (["city", "status"], ["city", "status"]))
+        _, output, _ = self.call("ignored", "suppliers", "--clear")
+        self.assertEqual(json.loads(output)["ignored_columns"], [])
+        for args, message in ((("ignored", "suppliers", "--ignore", "supplier_id"), "key column cannot be ignored"),
+                              (("ignored", "suppliers", "--ignore", "town"), "Column 'town' is not in any version"),
+                              (("ignored", "suppliers", "--clear", "--ignore", "city"), "Leave out --ignore"),
+                              (("ignored", "missing"), "does not exist")):
+            code, output, errors = self.call(*args)
+            self.assertEqual((code, output), (2, ""))
+            self.assertIn(message, errors)
+
     def test_records_export_flagged_rows_as_csv(self):
         _, output, _ = self.import_example("suppliers-messy.csv")
         identifier = str(json.loads(output)["id"])

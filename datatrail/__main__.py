@@ -39,6 +39,11 @@ def parser():
     ingest.add_argument("--max", action="append", dest="maximum", metavar="COLUMN:VALUE",
                         help="Flag rows whose typed COLUMN is above VALUE (inclusive bound)")
     datasets = commands.add_parser("datasets", help="List datasets")
+    ignored = commands.add_parser("ignored", help="Show or replace a dataset's default ignored columns")
+    ignored.add_argument("dataset")
+    ignored.add_argument("--ignore", action="append", metavar="COLUMN",
+                         help="Replace the saved defaults with COLUMN; repeatable")
+    ignored.add_argument("--clear", action="store_true", help="Save an empty default ignored-column list")
     imports = commands.add_parser("imports", help="List dataset snapshots")
     imports.add_argument("dataset")
     summary = commands.add_parser("summary", help="Show a dataset's quality and change counts for each version")
@@ -83,7 +88,9 @@ def parser():
     for command in (summary, history, diff, changes):
         command.add_argument("--ignore", action="append", metavar="COLUMN",
                              help="Leave COLUMN out of the comparison, so changes only there do not count; "
-                                  "repeatable")
+                                  "repeatable, and merged with the dataset's saved defaults")
+        command.add_argument("--no-defaults", action="store_false", dest="defaults",
+                             help="Do not apply the dataset's saved default ignored columns")
     for command in (datasets, imports, summary, records, trace, history, verify, diff, changes):
         # None means "not given", so a CSV export can reject explicit pagination.
         command.add_argument("--limit", type=int, help="Results per page, 1–1000 (default 100)")
@@ -102,11 +109,12 @@ def export(store, args):
         write(table_chunks(record_columns(headers, width), record_rows(records, width), args.spreadsheet))
         return
     if args.command == "diff":
-        changes = store.diff_changes(args.before, args.after, kinds=args.kind, ignore=args.ignore)
+        changes = store.diff_changes(args.before, args.after, kinds=args.kind, ignore=args.ignore,
+                                     defaults=args.defaults)
     else:
         selected = store.select_versions(args.dataset, since=args.since, until=args.until)
         changes = store.diff_changes(selected["before_id"], selected["after_id"], kinds=args.kind,
-                                     ignore=args.ignore)
+                                     ignore=args.ignore, defaults=args.defaults)
         if selected["skipped_flagged"]:
             versions = ", ".join(str(item["version"]) for item in selected["skipped_flagged"])
             print(f"Warning: comparing versions {selected['before_version']} and {selected['after_version']}; "
@@ -150,13 +158,22 @@ def main(argv=None):
             code = 1 if result["rejected_count"] else 0
         elif args.command == "datasets":
             result = store.datasets(args.limit, args.offset)
+        elif args.command == "ignored":
+            if args.clear and args.ignore:
+                raise InvalidInput("Leave out --ignore when clearing a dataset's default ignored columns.")
+            if args.clear:
+                result = store.set_ignored_columns(args.dataset, [])
+            elif args.ignore:
+                result = store.set_ignored_columns(args.dataset, args.ignore)
+            else:
+                result = store.ignored_columns(args.dataset)
         elif args.command == "imports":
             result = store.imports(args.dataset, args.limit, args.offset)
         elif args.command == "verify":
             result = store.verify(args.dataset, args.limit, args.offset)
             code = 1 if result["failed"] else 0
         elif args.command == "summary":
-            result = store.summary(args.dataset, args.limit, args.offset, ignore=args.ignore)
+            result = store.summary(args.dataset, args.limit, args.offset, ignore=args.ignore, defaults=args.defaults)
         elif args.command == "show":
             result = store.get_import(args.import_id)
         elif args.command == "records":
@@ -165,13 +182,14 @@ def main(argv=None):
         elif args.command == "trace":
             result = store.trace(args.dataset, args.key, args.limit, args.offset)
         elif args.command == "history":
-            result = store.history(args.dataset, args.key, args.limit, args.offset, ignore=args.ignore)
+            result = store.history(args.dataset, args.key, args.limit, args.offset, ignore=args.ignore,
+                                   defaults=args.defaults)
         elif args.command == "changes":
             result = store.latest_changes(args.dataset, args.limit, args.offset, kinds=args.kind, since=args.since,
-                                          until=args.until, ignore=args.ignore)
+                                          until=args.until, ignore=args.ignore, defaults=args.defaults)
         else:
             result = store.diff(args.before, args.after, args.limit, args.offset, kinds=args.kind,
-                                ignore=args.ignore)
+                                ignore=args.ignore, defaults=args.defaults)
         print(json.dumps(result, indent=2, ensure_ascii=False))
         return code
     except (InvalidInput, NotFound, Conflict, OSError, sqlite3.Error) as error:

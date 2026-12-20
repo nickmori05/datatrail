@@ -181,6 +181,7 @@ class StoreTests(unittest.TestCase):
         self.assertEqual([event["version"] for event in store.history("suppliers", "A")["events"]], [2, 1])
         self.assertEqual(store.summary("suppliers")["versions"][0]["changes"]["changed"], 1)
         self.assertEqual(new["column_types"], {})
+        self.assertEqual((old["ignored_columns"], store.datasets()[0]["ignored_columns"]), ([], []))
         with self.assertRaisesRegex(Conflict, "column types"):
             store.import_csv("suppliers", "id", b"id,name\nA,1\n", "typed.csv", ["name:integer"])
         typed = store.import_csv("orders", "id", b"id,qty\nA,x\n", "typed.csv", ["qty:integer"])
@@ -329,6 +330,77 @@ class StoreTests(unittest.TestCase):
             self.store.latest_changes("other", ignore=["city"])
         with self.assertRaises(NotFound):
             self.store.latest_changes("missing", ignore=["city"])
+
+    def test_databases_created_before_ignored_columns_are_upgraded_in_place(self):
+        legacy = self.database.with_name("legacy.sqlite3")
+        content = b"id,name,city\nA,Ada,Paris\n"
+        with closing(sqlite3.connect(legacy)) as connection:
+            connection.executescript((Path(__file__).parent / "fixtures" / "schema-before-ignored-columns.sql")
+                                     .read_text())
+            connection.execute("INSERT INTO datasets VALUES (1, 'suppliers', 'id', '{}', '{}')")
+            connection.execute("INSERT INTO imports VALUES (1, 1, 1, 'old.csv', ?, '2026-01-01T00:00:00+00:00', "
+                               "'[\"id\", \"name\", \"city\"]', 1, 1, 0, ?, 'comma')",
+                               (hashlib.sha256(content).hexdigest(), content))
+            connection.execute("""INSERT INTO records VALUES (1, 1, 2, 'A', '["A", "Ada", "Paris"]',
+                                  '{"id": "A", "name": "Ada", "city": "Paris"}', '[]', 0, '[]', '{}')""")
+            connection.commit()
+        store = Store(legacy)
+        store.initialize()
+        store.initialize()
+        self.assertEqual(store.get_import(1)["ignored_columns"], [])
+        self.assertEqual(store.datasets()[0]["ignored_columns"], [])
+        self.assertEqual(store.summary("suppliers")["ignored_columns"], [])
+        self.assertEqual(store.source(1), content)
+        store.set_ignored_columns("suppliers", ["city"])
+        self.assertEqual(store.ignored_columns("suppliers")["ignored_columns"], ["city"])
+        later = store.import_csv("suppliers", "id", b"id,name,city\nA,Ada,Lyon\n", "new.csv")
+        self.assertEqual(store.diff(1, later["id"])["counts"]["unchanged"], 1)
+
+    def test_saved_ignored_columns_are_validated_and_listed_with_dataset_settings(self):
+        first = self.ingest(b"id,name,city\nA,Ada,Paris\n")
+        self.assertEqual((first["ignored_columns"], self.store.datasets()[0]["ignored_columns"]), ([], []))
+        saved = self.store.set_ignored_columns("suppliers", [" city", "name", "city"])
+        self.assertEqual(saved["ignored_columns"], ["city", "name"])
+        self.assertEqual(self.store.ignored_columns("suppliers"), saved)
+        self.assertEqual(self.store.datasets()[0]["ignored_columns"], ["city", "name"])
+        self.assertEqual(self.store.get_import(first["id"])["ignored_columns"], ["city", "name"])
+        self.assertEqual(self.store.summary("suppliers")["ignored_columns"], ["city", "name"])
+        self.assertEqual(self.store.set_ignored_columns("suppliers", [])["ignored_columns"], [])
+        for ignore, message in ((["id"], "key column cannot be ignored"), (["town"], "Column 'town' is not in any"),
+                                ([" "], "nonempty column names"), ("city", "must be a list")):
+            with self.subTest(ignore=ignore), self.assertRaisesRegex(InvalidInput, message):
+                self.store.set_ignored_columns("suppliers", ignore)
+        self.assertEqual(self.store.ignored_columns("suppliers")["ignored_columns"], [])
+        with self.assertRaises(NotFound):
+            self.store.set_ignored_columns("missing", ["city"])
+
+    def test_saved_ignored_columns_apply_to_comparisons_and_merge_with_request_ignore(self):
+        before = self.ingest(b"id,name,city,synced_at\nA,Ada,Paris,1\nB,Bob,Rome,1\n")
+        after = self.ingest(b"id,name,city,synced_at\nA,Ada,Lyon,2\nB,Bill,Rome,2\n")
+        other_before = self.ingest(b"id,name,city\nA,Ada,Paris\n", dataset="other")
+        other_after = self.ingest(b"id,name,city\nA,Ada,Lyon\n", dataset="other")
+        self.store.set_ignored_columns("suppliers", ["synced_at"])
+        diff = self.store.diff(before["id"], after["id"])
+        self.assertEqual((diff["ignored"], diff["counts"]),
+                         (["synced_at"], {"added": 0, "removed": 0, "changed": 2, "unchanged": 0}))
+        merged = self.store.diff(before["id"], after["id"], ignore=["city"])
+        self.assertEqual((merged["ignored"], merged["counts"]["changed"], merged["counts"]["unchanged"]),
+                         (["city", "synced_at"], 1, 1))
+        skipped = self.store.diff(before["id"], after["id"], defaults=False)
+        self.assertEqual((skipped["ignored"], skipped["counts"]["changed"]), ([], 2))
+        self.assertEqual(self.store.latest_changes("suppliers")["ignored"], ["synced_at"])
+        self.assertEqual(self.store.history("suppliers", "A")["ignored"], ["synced_at"])
+        self.assertEqual([event["fields"] for event in self.store.history("suppliers", "A")["events"]
+                          if event["kind"] == "changed"], [{"city": {"before": "Paris", "after": "Lyon"}}])
+        summary = self.store.summary("suppliers")
+        self.assertEqual((summary["ignored"], summary["ignored_columns"],
+                          summary["versions"][0]["changes"]["changed"]), (["synced_at"], ["synced_at"], 2))
+        self.assertEqual(self.store.diff(other_before["id"], other_after["id"])["ignored"], [])
+        with self.assertRaisesRegex(Conflict, "same dataset"):
+            self.store.diff(before["id"], other_after["id"])
+        exported = list(self.store.diff_changes(before["id"], after["id"], kinds=["changed"]))
+        self.assertEqual({change["key"] for change in exported}, {"A", "B"})
+        self.assertNotIn("synced_at", exported[0]["fields"])
 
     def test_latest_changes_compares_newest_clean_snapshots_and_reports_skipped_flags(self):
         self.ingest(b"id,name\nA,Ada\n")

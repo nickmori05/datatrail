@@ -195,7 +195,42 @@ class ApiTests(unittest.TestCase):
         operations = self.client.get("/openapi.json").json()["paths"]
         for path in ("/diff", "/datasets/{dataset}/changes", "/datasets/{dataset}/history",
                      "/datasets/{dataset}/summary"):
-            self.assertIn("ignore", {item["name"] for item in operations[path]["get"]["parameters"]})
+            names = {item["name"] for item in operations[path]["get"]["parameters"]}
+            self.assertEqual(names & {"ignore", "defaults"}, {"ignore", "defaults"})
+
+    def test_saved_ignored_columns_are_set_over_http_and_applied_to_comparisons(self):
+        before = self.upload(b"id,name,synced\nA,Ada,1\nB,Bob,1\n").json()
+        after = self.upload(b"id,name,synced\nA,Ada,2\nB,Bill,2\n").json()
+        self.assertEqual(self.client.get("/datasets").json()[0]["ignored_columns"], [])
+        saved = self.client.post("/datasets/suppliers/ignored", params={"ignore": ["synced", "synced"]})
+        self.assertEqual(saved.status_code, 200, saved.text)
+        self.assertEqual(saved.json()["ignored_columns"], ["synced"])
+        self.assertEqual(self.client.get("/datasets/suppliers/ignored").json()["ignored_columns"], ["synced"])
+        self.assertEqual(self.client.get(f"/imports/{before['id']}").json()["ignored_columns"], ["synced"])
+        diff = self.client.get("/diff", params={"before": before["id"], "after": after["id"]}).json()
+        self.assertEqual((diff["ignored"], diff["counts"]["changed"], diff["counts"]["unchanged"]), (["synced"], 1, 1))
+        merged = self.client.get("/datasets/suppliers/changes", params={"ignore": "name"}).json()
+        self.assertEqual(merged["ignored"], ["name", "synced"])
+        skipped = self.client.get("/diff", params={"before": before["id"], "after": after["id"],
+                                                   "defaults": False}).json()
+        self.assertEqual((skipped["ignored"], skipped["counts"]["changed"]), ([], 2))
+        history = self.client.get("/datasets/suppliers/history", params={"key": "A"}).json()
+        self.assertEqual((history["ignored"], [event["version"] for event in history["events"]]), (["synced"], [1]))
+        summary = self.client.get("/datasets/suppliers/summary").json()
+        self.assertEqual((summary["ignored"], summary["ignored_columns"],
+                          summary["versions"][0]["changes"]["changed"]), (["synced"], ["synced"], 1))
+        csv_changes = self.client.get("/datasets/suppliers/changes", params={"format": "csv"})
+        self.assertEqual(csv_changes.text, "key,kind,field,before,after,before_record,after_record\r\n"
+                                           "B,changed,name,Bob,Bill,2,2\r\n")
+        for params, status in (({"ignore": "id"}, 400), ({"ignore": "missing"}, 400)):
+            with self.subTest(params=params):
+                self.assertEqual(self.client.post("/datasets/suppliers/ignored", params=params).status_code, status)
+        self.assertEqual(self.client.get("/datasets/suppliers/ignored").json()["ignored_columns"], ["synced"])
+        self.assertEqual(self.client.post("/datasets/missing/ignored", params={"ignore": "name"}).status_code, 404)
+        cleared = self.client.post("/datasets/suppliers/ignored")
+        self.assertEqual(cleared.json()["ignored_columns"], [])
+        self.assertEqual(self.client.get("/diff", params={"before": before["id"], "after": after["id"]})
+                         .json()["ignored"], [])
 
     def test_diff_and_changes_download_as_csv(self):
         before = self.upload(b"id,name\nA,Ada\nB,Bob\n").json()

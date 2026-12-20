@@ -52,6 +52,7 @@ python3 -m datatrail changes suppliers
 python3 -m datatrail changes suppliers --since 1
 python3 -m datatrail changes suppliers --until 2
 python3 -m datatrail changes suppliers --ignore city
+python3 -m datatrail ignored suppliers --ignore city
 python3 -m datatrail changes suppliers --format csv > changes.csv
 python3 -m datatrail changes suppliers --format csv --spreadsheet > changes-for-excel.csv
 python3 -m datatrail trace suppliers S002
@@ -109,6 +110,8 @@ Interactive docs are at `http://127.0.0.1:8000/docs`. The API reads the same
 | POST | `/datasets/{name}/imports?key=column&required=email&allow=region:east` | Upload with value rules |
 | POST | `/datasets/{name}/imports?key=column&type=amount:decimal&min=amount:0` | Upload with a typed range |
 | GET | `/datasets` | List datasets |
+| GET | `/datasets/{name}/ignored` | Show a dataset's saved default ignored columns |
+| POST | `/datasets/{name}/ignored?ignore=synced_at` | Replace a dataset's saved default ignored columns |
 | GET | `/datasets/{name}/imports` | List snapshots, newest first |
 | GET | `/datasets/{name}/summary` | Quality and change counts for each version, newest first |
 | GET | `/datasets/{name}/verify` | Check each import's saved data against its original bytes |
@@ -125,6 +128,7 @@ Interactive docs are at `http://127.0.0.1:8000/docs`. The API reads the same
 | GET | `/datasets/{name}/changes?since=1` | Compare a baseline version with the newest clean snapshot |
 | GET | `/datasets/{name}/changes?until=2` | Compare an end version with the newest clean snapshot before it |
 | GET | `/datasets/{name}/changes?ignore=synced_at` | Compare without a column; also on `/diff`, `history` and `summary` |
+| GET | `/datasets/{name}/changes?defaults=false` | Compare every column, skipping saved default ignored columns |
 | GET | `/diff?before=1&after=2&format=csv` | Download every change between two clean snapshots as CSV |
 | GET | `/datasets/{name}/changes?format=csv` | Download every change between chosen versions as CSV |
 | GET | `/datasets/{name}/changes?format=csv&spreadsheet=true` | Download the same CSV prepared for a spreadsheet |
@@ -138,7 +142,7 @@ again. An import with flagged rows is still saved; check `rejected_count` and
 
 | Status | Meaning |
 | --- | --- |
-| `400` | Invalid CSV, column types, value rules or ranges, an unknown or key column in `ignore`, or a record filter naming a column the import does not have |
+| `400` | Invalid CSV, column types, value rules or ranges, an unknown or key column in `ignore` or saved ignored columns, or a record filter naming a column the import does not have |
 | `404` | Missing dataset, import or version |
 | `409` | Changed key column, column types or value rules, or a comparison involving flagged snapshots |
 | `413` | Upload larger than 5 MiB, checked while streaming even without a reliable Content-Length |
@@ -320,8 +324,10 @@ saved before ranges existed have no bounds.
 
   `changes` counts the same way as `diff`, so a version that only reorders
   columns has no changed keys. Flagged versions are skipped, as they are by
-  `changes`. It accepts `--limit` and `--offset`; a version on one page is still
-  compared with an older clean version on another.
+  `changes`. The top level also includes `ignored_columns`, the dataset's saved
+  defaults, and `ignored`, the columns left out of this summary. It accepts
+  `--limit` and `--offset`; a version on one page is still compared with an
+  older clean version on another.
 - `show ID` prints one import's source name, SHA-256, timestamp, columns, column
   types, record counts and `issue_counts`: how many rows carry each issue code,
   with zeros for codes that did not occur. It never prints the file contents.
@@ -396,9 +402,24 @@ that column:
 - Each column must appear in at least one version of the dataset, so a typo is
   an error (`400`, exit 2) rather than silently ignoring nothing. The key column
   cannot be ignored.
-- Ignoring is per request and changes no stored data. Imports, quality checks,
-  `trace`, `records` and `issue_counts` still see every column, so ignoring a
-  column never unflags a row that broke a rule in it.
+- A dataset can save default ignored columns with `ignored DATASET --ignore COLUMN`
+  (repeatable; `POST /datasets/{name}/ignored?ignore=COLUMN`). `ignored DATASET`
+  (`GET /datasets/{name}/ignored`) shows the saved list. `--clear` or a POST with
+  no `ignore` parameters saves an empty list. Names are checked like a
+  comparison's `--ignore`: each must appear in some version, and the key column
+  cannot be ignored. Unlike the key column, types and value rules, the saved
+  list can be replaced later. `datasets`, `show`, import responses and `summary`
+  include `ignored_columns`. Databases created before saved ignored columns
+  existed are upgraded in place on startup; their datasets start with none.
+- `diff`, `changes`, `history` and `summary` apply those saved defaults
+  automatically. Per-request `--ignore` (`ignore=` in the API) is merged with
+  them, so `--ignore city` still leaves out a saved `synced_at`. `--no-defaults`
+  (`defaults=false` in the API) skips the saved list and uses only the columns
+  named on that request. Results still include `ignored`, the columns actually
+  left out. `diff` uses the defaults of the dataset both imports belong to.
+- Saving or applying ignored columns changes no imported records. Imports,
+  quality checks, `trace`, `records` and `issue_counts` still see every column,
+  so ignoring a column never unflags a row that broke a rule in it.
 
 ## CSV exports
 
@@ -558,7 +579,8 @@ Tests use temporary databases and synthetic fixtures. They cover parsing edge
 cases, duplicate handling, value rules and ranges, source preservation, atomic rollback,
 concurrent retries and version allocation, schema upgrades, key history,
 dataset summaries (including randomized checks that their change counts match
-`diff`, with and without ignored columns), batched comparisons (randomized
+`diff`, with and without ignored columns), saved default ignored columns,
+batched comparisons (randomized
 checks against a whole-snapshot comparison, key order for non-ASCII keys, flat
 memory and no lock held between batches), pagination, CLI and API error paths,
 formula escaping, flagged record exports, record filters by column and rule
@@ -615,6 +637,6 @@ check.
   counts changes but does not list them; use `changes --until VERSION` for that.
   With `--ignore`, a version where every record differs only in an ignored
   column takes about 0.13 s, since each record is then compared field by field.
-- Ignored columns are chosen per request and cannot be saved with a dataset.
-  They are matched by exact name, so a column renamed between exports has to be
-  listed under both names.
+- Ignored columns are matched by exact name, so a column renamed between
+  exports has to be listed under both names, including in a dataset's saved
+  defaults.
